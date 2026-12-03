@@ -15,13 +15,18 @@ internal sealed class TrayApplication : ApplicationContext
     private readonly ContextMenuStrip menu = new();
     private readonly ToolStripMenuItem automationItem;
     private readonly NotifyIcon icon;
+    private readonly GlobalHotkey hotkey;
     private readonly System.Windows.Forms.Timer uiTimer = new() { Interval = 200 };
     private readonly Task automationTask;
     private readonly Task mediaTask;
     private AppSettings settings = AppFiles.Load();
     private CancellationTokenSource? obsConnection;
     private SettingsForm? form;
+    private Task<string>? playerTest;
+    private string? obsProblem;
+    private string? displayedProblem;
     private bool connected;
+    private bool mediaOperationFailed;
     private bool exiting;
 
     public TrayApplication(bool showSettings)
@@ -30,17 +35,31 @@ internal sealed class TrayApplication : ApplicationContext
         menu.Items.Add(automationItem);
         menu.Items.Add("Настройки", null, (_, _) => ShowSettings());
         menu.Items.Add("Открыть папку с логами", null, (_, _) => OpenLogDirectory());
+        menu.Items.Add("Открыть страницу обновлений", null, (_, _) => OpenReleasePage());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Выход", null, async (_, _) => await ExitAsync());
         icon = new NotifyIcon { ContextMenuStrip = menu };
         icon.DoubleClick += (_, _) => ShowSettings();
-        UpdateTray();
-        icon.Visible = true;
+        hotkey = new GlobalHotkey(ToggleAutomation);
+        ConfigureHotkey();
 
-        uiTimer.Tick += (_, _) => form?.UpdateLiveStatus(media.Sessions);
+        uiTimer.Tick += (_, _) =>
+        {
+            form?.UpdateLiveStatus(media.Sessions);
+            UpdateTray();
+        };
         uiTimer.Start();
         AppFiles.Log("TrulaAutoPause запущена.");
+        try
+        {
+            AppFiles.RepairStartupPath();
+        }
+        catch (Exception error) when (AppFiles.IsStorageError(error))
+        {
+            AppFiles.Log($"Не удалось обновить путь автозапуска ({error.GetType().Name}).");
+        }
         StartObs();
+        icon.Visible = true;
         mediaTask = MediaPolling.RunAsync(media.RefreshAsync, RetryDelay, AppFiles.Log, lifetime.Token);
         automationTask = RunAutomationAsync(lifetime.Token);
         if (showSettings)
@@ -52,43 +71,86 @@ internal sealed class TrayApplication : ApplicationContext
         if (exiting)
             return;
 
-        form ??= new SettingsForm(() => settings, ApplySettings);
+        form ??= new SettingsForm(() => settings, ApplySettings, TestPlayerAsync);
         form.Show();
         form.UpdateLiveStatus(media.Sessions);
         form.Activate();
     }
 
-    private void ApplySettings(AppSettings updated)
+    private string? ApplySettings(AppSettings updated)
     {
         AppFiles.Save(updated);
+        UseSettings(updated);
+        string? problem = ConfigureHotkey();
+        UpdateTray();
+        return problem;
+    }
+
+    private void UseSettings(AppSettings updated)
+    {
         AppSettings previous = settings;
         settings = updated;
+        if (!string.Equals(updated.PlayerId, previous.PlayerId, StringComparison.OrdinalIgnoreCase))
+        {
+            mediaOperationFailed = false;
+            automation.ClearCommandFailure();
+        }
+        if (updated.NotifyProblems != previous.NotifyProblems)
+            displayedProblem = null;
 
         if (updated.Endpoint != previous.Endpoint)
             StartObs();
-        else if (updated.Input != previous.Input || updated.ThresholdDb != previous.ThresholdDb ||
+        else if (!updated.Inputs.SequenceEqual(previous.Inputs) || updated.ThresholdDb != previous.ThresholdDb ||
+                 updated.TriggerDelayMs != previous.TriggerDelayMs ||
                  updated.AutomationEnabled != previous.AutomationEnabled)
             gate.Reset(clock.Elapsed);
 
         UpdateTray();
     }
 
+    private string? ConfigureHotkey()
+    {
+        if (hotkey.TrySet(settings.ToggleHotkey))
+            return null;
+
+        string message = $"Ctrl+Alt+F{settings.ToggleHotkey} занята. Выберите другую клавишу.";
+        AppFiles.Log(message);
+        return message;
+    }
+
     private void ToggleAutomation()
     {
+        if (exiting)
+            return;
+
+        UseSettings(settings with { AutomationEnabled = !settings.AutomationEnabled });
         try
         {
-            ApplySettings(settings with { AutomationEnabled = !settings.AutomationEnabled });
+            AppFiles.Save(settings);
         }
         catch (Exception error) when (AppFiles.IsStorageError(error))
         {
-            ReportStorageProblem("Не удалось сохранить состояние автоматики.", error);
+            ReportStorageProblem("Режим автоматики изменён. Не удалось сохранить его для следующего запуска.", error);
         }
+    }
+
+    private Task<string> TestPlayerAsync(string? selected)
+    {
+        if (exiting)
+            return Task.FromResult("Утилита завершает работу.");
+        if (playerTest is { IsCompleted: false } ||
+            settings.AutomationEnabled && gate.State(clock.Elapsed, settings) == AudioState.Loud)
+            return Task.FromResult("Плеер занят автоматикой. Повторите тест после заказа.");
+
+        playerTest = automation.TestPlayerAsync(selected, media.Sessions, clock.Elapsed);
+        return playerTest;
     }
 
     private void StartObs()
     {
         obsConnection?.Cancel();
         connected = false;
+        obsProblem = null;
         gate.Reset(clock.Elapsed);
         UpdateTray();
 
@@ -113,6 +175,7 @@ internal sealed class TrayApplication : ApplicationContext
                         await obs.ConnectAsync(endpoint, token);
                         token.ThrowIfCancellationRequested();
                         connected = true;
+                        obsProblem = null;
                         lastError = null;
                         UpdateTray();
                         AppFiles.Log("Подключено к OBS.");
@@ -121,6 +184,8 @@ internal sealed class TrayApplication : ApplicationContext
                     catch (Exception error) when (!token.IsCancellationRequested)
                     {
                         connected = false;
+                        obsProblem = error is ObsException { AuthenticationError: true }
+                            ? "OBS: проверьте пароль" : "OBS не отвечает";
                         gate.Disconnect(clock.Elapsed);
                         UpdateTray();
                         string description = ObsConnection.Describe(error);
@@ -140,7 +205,7 @@ internal sealed class TrayApplication : ApplicationContext
 
     private void OnMeters(JsonElement inputs)
     {
-        double? level = ObsConnection.FindPeakDb(inputs, settings.Input);
+        double? level = ObsConnection.FindPeakDb(inputs, settings.Inputs);
         gate.Observe(level, settings.ThresholdDb, clock.Elapsed);
     }
 
@@ -155,9 +220,11 @@ internal sealed class TrayApplication : ApplicationContext
                 {
                     TimeSpan now = clock.Elapsed;
                     await automation.TickAsync(settings, gate.State(now, settings), media.Sessions, now);
+                    mediaOperationFailed = false;
                 }
                 catch (Exception error)
                 {
+                    mediaOperationFailed = true;
                     AppFiles.Log($"Медиасессия временно недоступна ({error.GetType().Name}).");
                     await Task.Delay(RetryDelay, token);
                 }
@@ -172,10 +239,50 @@ internal sealed class TrayApplication : ApplicationContext
     {
         automationItem.Text = settings.AutomationEnabled ? "Автоматика: Вкл" : "Автоматика: Пауза";
         automationItem.Checked = settings.AutomationEnabled;
-        icon.Text = !settings.AutomationEnabled ? "TrulaAutoPause — Автоматика на паузе"
-            : connected ? "TrulaAutoPause — Подключено к OBS" : "TrulaAutoPause — Ожидание OBS...";
-        icon.Icon = !settings.AutomationEnabled ? SystemIcons.Application
-            : connected ? SystemIcons.Information : SystemIcons.Warning;
+        automationItem.ShortcutKeyDisplayString = hotkey.ActiveKey == 0 ? "" : $"Ctrl+Alt+F{hotkey.ActiveKey}";
+        string? problem = settings.AutomationEnabled && settings.Inputs.Length != 0 ? FindProblem() : null;
+
+        string status = !settings.AutomationEnabled ? "Автоматика на паузе"
+            : problem ?? (!connected ? "Ожидание OBS…" : settings.Inputs.Length == 0 ? "Выберите источники OBS" : "Подключено к OBS");
+        string tooltip = $"TrulaAutoPause — {status}";
+        if (icon.Text != tooltip)
+            icon.Text = tooltip;
+        Icon nextIcon = !settings.AutomationEnabled ? SystemIcons.Application
+            : problem is not null || !connected ? SystemIcons.Warning : SystemIcons.Information;
+        if (icon.Icon != nextIcon)
+            icon.Icon = nextIcon;
+
+        if (settings.NotifyProblems && icon.Visible && problem is not null && problem != displayedProblem)
+            icon.ShowBalloonTip(4000, "TrulaAutoPause", problem, ToolTipIcon.Warning);
+        displayedProblem = problem;
+    }
+
+    private string? FindProblem()
+    {
+        if (!connected)
+            return obsProblem;
+        if (settings.PlayerId is { } id && PlayerSelection.IsBrowser(id))
+            return "Выберите десктопный плеер";
+        if (mediaOperationFailed || automation.CommandFailed)
+            return "Плеер не ответил на команду";
+        if (media.Sessions is null)
+            return "Медиаслужба Windows недоступна";
+        return PlayerSelection.Find(media.Sessions, settings.PlayerId) is null ? "Выбранный плеер не найден" : null;
+    }
+
+    private void OpenReleasePage()
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo("https://github.com/Fanatat/trulo_vs_yandex/releases/latest")
+            {
+                UseShellExecute = true
+            })?.Dispose();
+        }
+        catch (Win32Exception error)
+        {
+            ReportStorageProblem("Не удалось открыть страницу обновлений.", error);
+        }
     }
 
     private void OpenLogDirectory()
@@ -209,7 +316,7 @@ internal sealed class TrayApplication : ApplicationContext
         uiTimer.Stop();
         try
         {
-            await Task.WhenAll(automationTask, mediaTask);
+            await Task.WhenAll(automationTask, mediaTask, playerTest ?? Task.FromResult(""));
             await automation.TickAsync(settings, AudioState.Quiet, media.Sessions, clock.Elapsed, exiting: true);
         }
         catch (Exception error)
@@ -230,6 +337,7 @@ internal sealed class TrayApplication : ApplicationContext
         {
             uiTimer.Dispose();
             form?.Dispose();
+            hotkey.Dispose();
             icon.Dispose();
             menu.Dispose();
             lifetime.Dispose();

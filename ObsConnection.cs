@@ -6,7 +6,10 @@ using System.Text.Json;
 
 namespace TrulaAutoPause;
 
-internal sealed class ObsException(string message) : Exception(message);
+internal sealed class ObsException(string message, bool authenticationError = false) : Exception(message)
+{
+    public bool AuthenticationError { get; } = authenticationError;
+}
 
 internal sealed class ObsConnection : IDisposable
 {
@@ -35,7 +38,7 @@ internal sealed class ObsConnection : IDisposable
         if (data.TryGetProperty("authentication", out JsonElement auth))
         {
             if (endpoint.Password.Length == 0)
-                throw new ObsException("OBS требует пароль. Введите его из настроек WebSocket.");
+                throw new ObsException("OBS требует пароль. Введите его из настроек WebSocket.", authenticationError: true);
 
             string secret = Hash(endpoint.Password + auth.GetProperty("salt").GetString());
             identify["authentication"] = Hash(secret + auth.GetProperty("challenge").GetString());
@@ -94,27 +97,31 @@ internal sealed class ObsConnection : IDisposable
         }
     }
 
-    public static double? FindPeakDb(JsonElement inputs, ObsInput? selected)
+    public static double? FindPeakDb(JsonElement inputs, IReadOnlyList<ObsInput> selected)
     {
-        if (selected is null)
+        if (selected.Count == 0)
             return null;
 
+        double? peak = null;
         foreach (JsonElement input in inputs.EnumerateArray())
         {
-            if (!selected.Matches(OptionalString(input, "inputName"), OptionalString(input, "inputUuid")))
+            string? name = OptionalString(input, "inputName");
+            string? uuid = OptionalString(input, "inputUuid");
+            if (!selected.Any(source => source.Matches(name, uuid)))
                 continue;
 
-            double peak = 0;
+            peak ??= 0;
             foreach (JsonElement channel in input.GetProperty("inputLevelsMul").EnumerateArray())
             {
                 // OBS sends [magnitude, peak, input peak] for each channel.
                 if (channel.GetArrayLength() > 1 && channel[1].ValueKind == JsonValueKind.Number &&
                     channel[1].TryGetDouble(out double value) && double.IsFinite(value))
-                    peak = Math.Max(peak, value);
+                    peak = Math.Max(peak.Value, value);
             }
-            return peak > 0 ? 20 * Math.Log10(peak) : -100;
         }
-        return null;
+        if (peak is not { } amplitude)
+            return null;
+        return amplitude > 0 ? 20 * Math.Log10(amplitude) : -100;
     }
 
     public static string Describe(Exception error) => error switch
@@ -136,7 +143,7 @@ internal sealed class ObsConnection : IDisposable
             if (result.MessageType == WebSocketMessageType.Close)
             {
                 if ((int?)socket.CloseStatus == 4009)
-                    throw new ObsException("OBS отклонил пароль. Проверьте пароль WebSocket.");
+                    throw new ObsException("OBS отклонил пароль. Проверьте пароль WebSocket.", authenticationError: true);
                 throw new ObsException("OBS закрыл соединение.");
             }
             if (result.MessageType != WebSocketMessageType.Text ||

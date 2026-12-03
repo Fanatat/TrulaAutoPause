@@ -1,4 +1,5 @@
 using System.Security;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Win32;
@@ -17,25 +18,29 @@ internal static class AppFiles
     private static string ConfigPath => Path.Combine(DirectoryPath, "config.json");
     private static string StartupCommand => $"\"{Application.ExecutablePath}\" --tray";
 
-    public static AppSettings Load()
+    public static AppSettings Load() => Load(ConfigPath);
+
+    internal static AppSettings Load(string path)
     {
         try
         {
-            if (!File.Exists(ConfigPath))
+            if (!File.Exists(path))
                 return new AppSettings();
 
-            var settings = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(ConfigPath)) ?? new AppSettings();
-            return settings with
+            var stored = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(path)) ?? new AppSettings();
+            var settings = stored.Normalize() with { LegacyPassword = null, Password = ReadPassword(stored) };
+            if (stored.LegacyPassword is not null || stored.LegacyInput is not null)
             {
-                Host = string.IsNullOrWhiteSpace(settings.Host) ? "127.0.0.1" : settings.Host.Trim(),
-                Port = Math.Clamp(settings.Port, 1, 65535),
-                Password = settings.Password ?? "",
-                Input = string.IsNullOrWhiteSpace(settings.Input?.Name) ? null : settings.Input,
-                PlayerId = string.IsNullOrWhiteSpace(settings.PlayerId) ? null : settings.PlayerId,
-                ThresholdDb = Math.Clamp(settings.ThresholdDb, -60, -10),
-                TriggerDelayMs = Math.Clamp(settings.TriggerDelayMs, 1, 10_000),
-                ResumeDelaySec = Math.Clamp(settings.ResumeDelaySec, 1, 15)
-            };
+                try
+                {
+                    Save(path, settings);
+                }
+                catch (Exception error) when (IsStorageError(error))
+                {
+                    Log($"Не удалось обновить формат config.json ({error.GetType().Name}).");
+                }
+            }
+            return settings;
         }
         catch (Exception error) when (error is JsonException || IsStorageError(error))
         {
@@ -44,18 +49,52 @@ internal static class AppFiles
         }
     }
 
-    public static void Save(AppSettings settings)
+    public static void Save(AppSettings settings) => Save(ConfigPath, settings);
+
+    internal static void Save(string path, AppSettings settings)
     {
-        Directory.CreateDirectory(DirectoryPath);
-        string temporaryPath = ConfigPath + ".tmp";
-        File.WriteAllText(temporaryPath, JsonSerializer.Serialize(settings, JsonOptions));
-        File.Move(temporaryPath, ConfigPath, overwrite: true);
+        var stored = settings with
+        {
+            LegacyPassword = null,
+            ProtectedPassword = settings.Password.Length == 0 ? settings.ProtectedPassword :
+                Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes(settings.Password), null,
+                    DataProtectionScope.CurrentUser))
+        };
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        string temporaryPath = path + ".tmp";
+        File.WriteAllText(temporaryPath, JsonSerializer.Serialize(stored, JsonOptions));
+        File.Move(temporaryPath, path, overwrite: true);
+    }
+
+    private static string ReadPassword(AppSettings stored)
+    {
+        if (string.IsNullOrEmpty(stored.ProtectedPassword))
+            return stored.LegacyPassword ?? "";
+
+        try
+        {
+            byte[] encrypted = Convert.FromBase64String(stored.ProtectedPassword);
+            return Encoding.UTF8.GetString(ProtectedData.Unprotect(encrypted, null, DataProtectionScope.CurrentUser));
+        }
+        catch (Exception error) when (error is CryptographicException or FormatException)
+        {
+            Log("Windows не смогла прочитать сохранённый пароль OBS. Введите его заново в настройках.");
+            return "";
+        }
     }
 
     public static bool StartsWithWindows()
     {
         using RegistryKey? key = Registry.CurrentUser.OpenSubKey(RunKey);
-        return string.Equals(key?.GetValue(RunValue) as string, StartupCommand, StringComparison.OrdinalIgnoreCase);
+        return key?.GetValue(RunValue) is string;
+    }
+
+    public static void RepairStartupPath()
+    {
+        using RegistryKey? key = Registry.CurrentUser.OpenSubKey(RunKey);
+        if (key?.GetValue(RunValue) is string command &&
+            !string.Equals(command, StartupCommand, StringComparison.OrdinalIgnoreCase))
+            SetStartup(true);
     }
 
     public static void SetStartup(bool enabled)
@@ -87,5 +126,5 @@ internal static class AppFiles
     }
 
     public static bool IsStorageError(Exception error) =>
-        error is IOException or UnauthorizedAccessException or SecurityException;
+        error is IOException or UnauthorizedAccessException or SecurityException or CryptographicException;
 }

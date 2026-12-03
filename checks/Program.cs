@@ -9,14 +9,75 @@ using Microsoft.Extensions.Logging;
 using TrulaAutoPause;
 
 CheckMeterTiming();
+CheckSettingsAndMeters();
+#if WINDOWS
+CheckProtectedConfig();
+#endif
 await CheckMediaPollingAsync();
 await CheckMeterOutageAsync(disconnect: true);
 await CheckMeterOutageAsync(disconnect: false);
 await CheckOwnershipAsync();
+await CheckPlayerTestAsync();
 await CheckWebSocketAsync(authenticated: true, rejectPassword: false);
 await CheckWebSocketAsync(authenticated: false, rejectPassword: false, idleScene: true);
 await CheckWebSocketAsync(authenticated: true, rejectPassword: true);
-Console.WriteLine("OK: задержки, восстановление медиасессий, ручная пауза, пропажа сигнала и тихая сцена OBS.");
+Console.WriteLine("OK: настройки, несколько источников, тест плеера, владение паузой и восстановление OBS/SMTC.");
+
+static void CheckSettingsAndMeters()
+{
+    const string legacy = """{"Host":"obs-pc","Input":{"Name":"Trula","Uuid":"trula"},"TriggerDelayMs":850}""";
+    var settings = JsonSerializer.Deserialize<AppSettings>(legacy)!.Normalize();
+    Require(settings.Inputs is [{ Name: "Trula", Uuid: "trula" }] && settings.LegacyInput is null &&
+        settings.TriggerDelayMs == 850, "legacy settings did not preserve the selected source and trigger delay");
+
+    Require(settings.Endpoint.Address().Scheme == "ws", "legacy endpoint changed protocol");
+    Require((settings with { UseTls = true }).Endpoint.Address().Scheme == "wss", "TLS endpoint did not use wss");
+
+    using var meters = JsonDocument.Parse("""
+        [
+          {"inputName":"Trula renamed","inputUuid":"trula","inputLevelsMul":[[0,0.03,0.99]]},
+          {"inputName":"Alerts","inputLevelsMul":[[0,0,0],[0,0.1,0.99]]},
+          {"inputName":"Desktop Audio","inputLevelsMul":[[1,1,1]]}
+        ]
+        """);
+    ObsInput[] selected = [settings.Inputs[0], new ObsInput("Alerts", null)];
+    Require(ObsConnection.FindPeakDb(meters.RootElement, selected) is double peak && Math.Abs(peak + 20) < 0.0001,
+        "combined meter did not pick the loudest selected post-fader peak");
+    Require(ObsConnection.FindPeakDb(meters.RootElement, [new ObsInput("Absent", null)]) is null,
+        "an unselected input supplied the meter");
+}
+
+#if WINDOWS
+static void CheckProtectedConfig()
+{
+    DirectoryInfo folder = Directory.CreateTempSubdirectory("trula-checks-");
+    string path = Path.Combine(folder.FullName, "config.json");
+    const string password = "OBS secret тест";
+    try
+    {
+        File.WriteAllText(path, JsonSerializer.Serialize(new AppSettings
+        {
+            LegacyPassword = password, LegacyInput = new ObsInput("Trula", "original")
+        }));
+        AppSettings migrated = AppFiles.Load(path);
+        Require(migrated.Password == password && migrated.Inputs is [{ Uuid: "original" }], "legacy configuration was lost");
+        using JsonDocument document = JsonDocument.Parse(File.ReadAllText(path));
+        Require(!document.RootElement.TryGetProperty("Password", out _) &&
+            !document.RootElement.TryGetProperty("Input", out _) &&
+            document.RootElement.TryGetProperty("ProtectedPassword", out _), "migration kept obsolete plaintext fields");
+        var saved = AppFiles.Load(path);
+        Require(saved.Password == password, "Windows could not decrypt the migrated password");
+
+        AppFiles.Save(path, saved with { Password = "", ProtectedPassword = null });
+        Require(AppFiles.Load(path).Password == "", "clearing the password restored the old value");
+        Console.WriteLine("OK: миграция и защита пароля OBS через Windows DPAPI.");
+    }
+    finally
+    {
+        folder.Delete(recursive: true);
+    }
+}
+#endif
 
 static void CheckMeterTiming()
 {
@@ -75,7 +136,7 @@ static async Task CheckMeterOutageAsync(bool disconnect)
     var gate = new AudioGate();
     var automation = new MusicAutomation(_ => { });
     var owned = new FakeSession("Yandex.Music", Playback.Playing);
-    var manuallyPaused = new FakeSession("Yandex.Music", Playback.Paused);
+    var manuallyPaused = new FakeSession("Spotify.Music", Playback.Paused);
     IMediaSession[] sessions = [owned, manuallyPaused];
     for (int time = 0; time <= 700; time += 50)
         gate.Observe(-30, settings.ThresholdDb, Ms(time));
@@ -141,6 +202,44 @@ static async Task CheckOwnershipAsync()
     await automation.TickAsync(settings, AudioState.Loud, [player, other], Ms(26000));
     await automation.TickAsync(settings with { AutomationEnabled = false }, AudioState.Loud, [player, other], Ms(27000));
     Require(other.Pauses == 1 && other.Plays == 1, "selected player was not released when automation was paused");
+}
+
+static async Task CheckPlayerTestAsync()
+{
+    var settings = new AppSettings();
+    var automation = new MusicAutomation(_ => { });
+    var player = new FakeSession("Yandex.Music", Playback.Playing);
+    var browser = new FakeSession("MSEdge._crx_yandexmusic", Playback.Playing);
+    IMediaSession[] sessions = [browser, player];
+    Require(PlayerSelection.Find(sessions, null) == player && PlayerSelection.Find(sessions, browser.Id) is null,
+        "a browser could be selected by app ID");
+    Require(PlayerSelection.Find([player, new FakeSession(player.Id, Playback.Paused)], player.Id) is null,
+        "the app ID silently selected between two sessions");
+
+    Task<string> test = automation.TestPlayerAsync(null, sessions, Ms(0));
+    await automation.TickAsync(settings, AudioState.Loud, sessions, Ms(100));
+    Require(player.Pauses == 1 && player.Plays == 0, "automation interfered with the test");
+    await test;
+    Require(player.State == Playback.Playing && player.Plays == 1 && browser.Pauses == 0, "test did not restore just the tested player");
+
+    player.State = Playback.Paused;
+    await automation.TestPlayerAsync(null, sessions, Ms(1000));
+    Require(player.Plays == 1 && player.Pauses == 1, "the test resumed a manually paused track");
+
+    player.State = Playback.Playing;
+    player.AcceptPlay = false;
+    await automation.TestPlayerAsync(null, sessions, Ms(2500));
+    player.AcceptPlay = true;
+    await automation.TickAsync(settings, AudioState.Loud, sessions, Ms(4000));
+    Require(player.State == Playback.Playing, "a failed test did not retain the obligation to restore music");
+
+    await automation.TickAsync(settings, AudioState.Quiet, sessions, Ms(5000));
+    await automation.TickAsync(settings, AudioState.Loud, sessions, Ms(6000));
+    player.State = Playback.Playing; // The streamer overrode the automatic pause.
+    await automation.TickAsync(settings, AudioState.Loud, sessions, Ms(7000));
+    int pauses = player.Pauses;
+    await automation.TickAsync(settings, AudioState.Loud, sessions, Ms(10_500));
+    Require(player.Pauses == pauses && player.State == Playback.Playing, "automation overrode the streamer's Play command");
 }
 
 static Task CheckWebSocketAsync(bool authenticated, bool rejectPassword, bool idleScene = false)
@@ -215,9 +314,9 @@ static Task CheckWebSocketAsync(bool authenticated, bool rejectPassword, bool id
             await obs.ListenAsync(frame =>
             {
                 frames++;
-                Require(ObsConnection.FindPeakDb(frame, inputs[0]) is double value && Math.Abs(value - -20) < 0.0001,
+                Require(ObsConnection.FindPeakDb(frame, inputs) is double value && Math.Abs(value - -20) < 0.0001,
                     "wrong channel peak or UUID matching");
-                Require(ObsConnection.FindPeakDb(frame, new ObsInput("Микрофон", null)) == 0, "legacy name matching failed");
+                Require(ObsConnection.FindPeakDb(frame, [new ObsInput("Микрофон", null)]) == 0, "legacy name matching failed");
             }, token);
             throw new InvalidOperationException("OBS close was ignored");
         }
