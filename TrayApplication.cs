@@ -1,3 +1,4 @@
+using System.IO;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Text.Json;
@@ -72,9 +73,8 @@ internal sealed class TrayApplication : ApplicationContext
             return;
 
         form ??= new SettingsForm(() => settings, ApplySettings, TestPlayerAsync);
-        form.Show();
+        form.Open();
         form.UpdateLiveStatus(media.Sessions);
-        form.Activate();
     }
 
     private string? ApplySettings(AppSettings updated)
@@ -336,7 +336,7 @@ internal sealed class TrayApplication : ApplicationContext
         if (disposing)
         {
             uiTimer.Dispose();
-            form?.Dispose();
+            form?.CloseForExit();
             hotkey.Dispose();
             icon.Dispose();
             menu.Dispose();
