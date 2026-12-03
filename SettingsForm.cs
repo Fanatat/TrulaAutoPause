@@ -33,6 +33,7 @@ internal sealed partial class SettingsForm : Window
         this.saveSettings = saveSettings;
         this.checkPlayer = checkPlayer;
         InitializeComponent();
+        Height = Math.Min(Height, Math.Max(MinHeight, SystemParameters.WorkArea.Height - 16));
         ElementHost.EnableModelessKeyboardInterop(this);
 
         AppSettings settings = currentSettings();
@@ -97,8 +98,13 @@ internal sealed partial class SettingsForm : Window
         base.OnSourceInitialized(e);
         IntPtr handle = new WindowInteropHelper(this).Handle;
         double scale = VisualTreeHelper.GetDpi(this).DpiScaleY;
-        double availableHeight = Screen.FromHandle(handle).WorkingArea.Height / scale - 16;
-        Height = Math.Clamp(availableHeight, MinHeight, Height);
+        System.Drawing.Rectangle workArea = Screen.FromHandle(handle).WorkingArea;
+        double availableHeight = workArea.Height / scale;
+        if (Height > availableHeight - 16)
+        {
+            Height = Math.Max(MinHeight, availableHeight - 16);
+            Top = workArea.Top / scale + Math.Max(0, (availableHeight - Height) / 2);
+        }
     }
 
     public void Open()
@@ -147,7 +153,11 @@ internal sealed partial class SettingsForm : Window
 
         e.Cancel = true;
         // Defer changing the visibility until WPF finishes handling the close request.
-        Dispatcher.BeginInvoke(new Action(() => { if (!closingForExit) Hide(); }));
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (!closingForExit)
+                Hide();
+        }));
     }
 
     private void MinimizeWindow(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;

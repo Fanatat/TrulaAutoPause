@@ -30,6 +30,7 @@ jobs:
           -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
           -p:EnableWindowsTargeting=true -p:DebugType=None -o dist
       - name: Check settings window
+        timeout-minutes: 2
         shell: powershell
         run: ./checks/SettingsSmoke.ps1 -Executable ./dist/TrulaAutoPause.exe -Screenshot "$PWD/settings-preview.png"
       - name: Upload settings preview

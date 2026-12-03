@@ -49,11 +49,44 @@ try {
     } 'The password button did not restore masking.'
 
     if ($Screenshot) {
+        Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class SettingsCapture
+{
+    [DllImport("user32.dll")]
+    public static extern bool PrintWindow(IntPtr window, IntPtr target, uint flags);
+}
+'@
+        $transform = $null
+        if ($window.TryGetCurrentPattern([Windows.Automation.TransformPattern]::Pattern, [ref]$transform) -and
+            $transform.Current.CanResize) {
+            # Capture the complete layout even on the runner's 720p desktop.
+            $initialBounds = $window.Current.BoundingRectangle
+            try {
+                $transform.Resize($initialBounds.Width, 870)
+                Start-Sleep -Milliseconds 300
+            }
+            catch {
+                Write-Warning 'The preview will use the default window size.'
+            }
+        }
         $bounds = $window.Current.BoundingRectangle
-        $bitmap = [Drawing.Bitmap]::new([int]$bounds.Width, [int]$bounds.Height)
+        $bitmap = [Drawing.Bitmap]::new([int]$bounds.Width, [int]$bounds.Height,
+            [Drawing.Imaging.PixelFormat]::Format24bppRgb)
         $graphics = [Drawing.Graphics]::FromImage($bitmap)
         try {
-            $graphics.CopyFromScreen([int]$bounds.Left, [int]$bounds.Top, 0, 0, $bitmap.Size)
+            $deviceContext = $graphics.GetHdc()
+            try {
+                $printed = [SettingsCapture]::PrintWindow($app.MainWindowHandle, $deviceContext, 2)
+            }
+            finally {
+                $graphics.ReleaseHdc($deviceContext)
+            }
+            $pixel = $bitmap.GetPixel(5, 65)
+            if (!$printed -or ($pixel.R -lt 8 -and $pixel.G -lt 8 -and $pixel.B -lt 8)) {
+                $graphics.CopyFromScreen([int]$bounds.Left, [int]$bounds.Top, 0, 0, $bitmap.Size)
+            }
             $bitmap.Save($Screenshot, [Drawing.Imaging.ImageFormat]::Png)
         }
         finally {
