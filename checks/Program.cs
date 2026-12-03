@@ -1,16 +1,22 @@
 using System.Net;
-using System.Net.Sockets;
 using System.Net.WebSockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.Logging;
 using TrulaAutoPause;
 
 CheckMeterTiming();
+await CheckMediaPollingAsync();
+await CheckMeterOutageAsync(disconnect: true);
+await CheckMeterOutageAsync(disconnect: false);
 await CheckOwnershipAsync();
 await CheckWebSocketAsync(authenticated: true, rejectPassword: false);
-await CheckWebSocketAsync(authenticated: false, rejectPassword: false);
+await CheckWebSocketAsync(authenticated: false, rejectPassword: false, idleScene: true);
 await CheckWebSocketAsync(authenticated: true, rejectPassword: true);
-Console.WriteLine("OK: порог и задержки, ручная пауза, смена медиасессии, OBS WebSocket v5 с паролем и без.");
+Console.WriteLine("OK: задержки, восстановление медиасессий, ручная пауза, пропажа сигнала и тихая сцена OBS.");
 
 static void CheckMeterTiming()
 {
@@ -20,26 +26,80 @@ static void CheckMeterTiming()
     AudioState State(int time) => gate.State(Ms(time), settings);
 
     Meter(-30, 0);
-    Require(State(700) == AudioState.Waiting, "a single sample triggered a pause");
-    Meter(-45, 50);
-    for (int time = 100; time <= 800; time += 50)
+    Require(State(100) == AudioState.Waiting && State(700) == AudioState.Waiting, "a single sample triggered a pause");
+    Meter(-30, 700);
+    Require(State(700) == AudioState.Waiting, "a gap in meter data counted as continuous sound");
+    Meter(-45, 750);
+    for (int time = 800; time < 1500; time += 50)
         Meter(-30, time);
-    Require(State(800) == AudioState.Loud, "700 ms of sound did not trigger a pause");
+    Require(State(1499) == AudioState.Waiting, "trigger fired before 700 ms of continuous sound");
+    Meter(-30, 1500);
+    Require(State(1500) == AudioState.Loud, "700 ms of sound did not trigger a pause");
+    Require(gate.State(Ms(1500), settings with { TriggerDelayMs = 900 }) == AudioState.Waiting, "configured trigger delay was ignored");
 
-    Meter(-60, 850);
-    Meter(-30, 900);
-    for (int time = 950; time <= 4950; time += 50)
+    Meter(-60, 1550);
+    Meter(-30, 1600);
+    for (int time = 1650; time < 5650; time += 50)
         Meter(-60, time);
-    Require(State(4949) == AudioState.Waiting && State(4950) == AudioState.Quiet, "silence window was not reset");
+    Require(State(5649) == AudioState.Waiting, "music resumed early after an interrupted silence");
+    Meter(-60, 5650);
+    Require(State(5650) == AudioState.Quiet, "music did not resume after 4 seconds of observed silence");
+}
 
-    gate.Reset(Ms(0));
+static async Task CheckMediaPollingAsync()
+{
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    int attempts = 0;
+    var log = new List<string>();
+    await MediaPolling.RunAsync(_ =>
+    {
+        switch (++attempts)
+        {
+            case 1: throw new COMException();
+            case 2: return Task.FromException(new TimeoutException());
+            case 3: return Task.FromException(new OperationCanceledException());
+            default:
+                timeout.Cancel();
+                return Task.CompletedTask;
+        }
+    }, Ms(5), log.Add, timeout.Token);
+
+    Require(attempts == 4 && log.Count == 3, "the media refresh loop stopped after an error");
+    Require(log[0].Contains("COMException") && log[1].Contains("TimeoutException") &&
+        log[2].Contains("OperationCanceledException"), "media refresh errors were not logged");
+}
+
+static async Task CheckMeterOutageAsync(bool disconnect)
+{
+    var settings = new AppSettings { ResumeDelaySec = 15 };
+    var gate = new AudioGate();
+    var automation = new MusicAutomation(_ => { });
+    var owned = new FakeSession("Yandex.Music", Playback.Playing);
+    var manuallyPaused = new FakeSession("Yandex.Music", Playback.Paused);
+    IMediaSession[] sessions = [owned, manuallyPaused];
     for (int time = 0; time <= 700; time += 50)
-        Meter(-30, time);
-    gate.Disconnect(Ms(1000));
-    gate.Disconnect(Ms(4000));
-    Require(State(4999) == AudioState.Waiting && State(5000) == AudioState.Quiet, "repeated disconnect stranded playback");
-    Meter(-30, 5250);
-    Require(State(5250) == AudioState.Waiting, "reconnect reused a previous sound window");
+        gate.Observe(-30, settings.ThresholdDb, Ms(time));
+    await Tick(700);
+    Require(owned.State == Playback.Paused, "outage test started without an owned pause");
+
+    if (disconnect)
+    {
+        gate.Disconnect(Ms(800));
+        gate.Disconnect(Ms(4800));
+    }
+
+    int returnAt = disconnect ? 6800 : 6950;
+    await Tick(returnAt - 1);
+    Require(owned.Plays == 0, "playback resumed during the grace period");
+    await Tick(returnAt);
+    Require(owned.State == Playback.Playing, "the OBS outage stranded an owned pause");
+    Require(manuallyPaused.Plays == 0, "the OBS outage overrode a manual pause");
+
+    gate.Observe(-30, settings.ThresholdDb, Ms(returnAt + 50));
+    await Tick(returnAt + 50);
+    Require(owned.Pauses == 1, "reconnect reused a previous sound window");
+
+    Task Tick(int time) => automation.TickAsync(settings, gate.State(Ms(time), settings), sessions, Ms(time));
 }
 
 static async Task CheckOwnershipAsync()
@@ -83,24 +143,12 @@ static async Task CheckOwnershipAsync()
     Require(other.Pauses == 1 && other.Plays == 1, "selected player was not released when automation was paused");
 }
 
-static async Task CheckWebSocketAsync(bool authenticated, bool rejectPassword)
+static Task CheckWebSocketAsync(bool authenticated, bool rejectPassword, bool idleScene = false)
 {
-    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-    var portProbe = new TcpListener(IPAddress.Loopback, 0);
-    portProbe.Start();
-    int port = ((IPEndPoint)portProbe.LocalEndpoint).Port;
-    portProbe.Stop();
+    return WithMockObsAsync(RunServerAsync, RunClientAsync);
 
-    using var listener = new HttpListener();
-    listener.Prefixes.Add($"http://127.0.0.1:{port}/");
-    listener.Start();
-    await Task.WhenAll(RunServerAsync(), RunClientAsync()).WaitAsync(timeout.Token);
-
-    async Task RunServerAsync()
+    async Task RunServerAsync(WebSocket socket, CancellationToken token)
     {
-        CancellationToken token = timeout.Token;
-        HttpListenerContext context = await listener.GetContextAsync().WaitAsync(token);
-        using WebSocket socket = (await context.AcceptWebSocketAsync("obswebsocket.json")).WebSocket;
         const string hello = "{\"op\":0,\"d\":{\"rpcVersion\":1";
         await Send(socket, hello, token, end: false);
         await Send(socket, authenticated ? " ,\"authentication\":{\"salt\":\" salt\",\"challenge\":\"challenge\"}}}" : "}}", token);
@@ -140,13 +188,14 @@ static async Task CheckWebSocketAsync(bool authenticated, bool rejectPassword)
                 responseData = new { inputs = new[] { new { inputName = "Trula", inputUuid = "trula" } } }
             }
         }), token);
+        if (idleScene)
+            await Task.Delay(TimeSpan.FromSeconds(5), token);
         await Send(socket, meter, token);
         await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "OBS shutdown", token);
     }
 
-    async Task RunClientAsync()
+    async Task RunClientAsync(int port, CancellationToken token)
     {
-        CancellationToken token = timeout.Token;
         using var obs = new ObsConnection();
         try
         {
@@ -177,6 +226,35 @@ static async Task CheckWebSocketAsync(bool authenticated, bool rejectPassword)
             Require(frames == 1, "a meter frame was lost or replayed");
         }
     }
+}
+
+static async Task WithMockObsAsync(Func<WebSocket, CancellationToken, Task> respond, Func<int, CancellationToken, Task> check)
+{
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    CancellationToken token = timeout.Token;
+    var builder = WebApplication.CreateSlimBuilder();
+    builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
+    builder.Logging.ClearProviders();
+    await using var mock = builder.Build();
+    var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    mock.UseWebSockets();
+    mock.Run(async context =>
+    {
+        try
+        {
+            using var socket = await context.WebSockets.AcceptWebSocketAsync("obswebsocket.json");
+            await respond(socket, token);
+            completed.SetResult();
+        }
+        catch (Exception error)
+        {
+            completed.SetException(error);
+        }
+    });
+
+    await mock.StartAsync(token);
+    int port = new Uri(mock.Urls.Single()).Port;
+    await Task.WhenAll(completed.Task, check(port, token)).WaitAsync(token);
 }
 
 static Task Send(WebSocket socket, string text, CancellationToken token, bool end = true) =>

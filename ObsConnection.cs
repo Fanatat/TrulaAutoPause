@@ -81,8 +81,8 @@ internal sealed class ObsConnection : IDisposable
     {
         while (!cancellationToken.IsCancellationRequested)
         {
-            using var deadline = Deadline(cancellationToken);
-            using JsonDocument message = await ReceiveAsync(deadline.Token);
+            // Idle scenes can keep the connection open without sending meter events.
+            using JsonDocument message = await ReceiveAsync(cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             JsonElement root = message.RootElement;
             if (root.GetProperty("op").GetInt32() != 5)

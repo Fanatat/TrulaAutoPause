@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 
 namespace TrulaAutoPause;
@@ -23,6 +24,7 @@ internal sealed class SettingsForm : Form
     private readonly Label resumeValue = new() { AutoSize = true, Anchor = AnchorStyles.Left };
     private readonly CheckBox startup = new() { AutoSize = true, Text = "Запускать вместе с Windows" };
     private CancellationTokenSource? previewConnection;
+    private long? lastMeterUpdate;
     private string[] playerIds = [];
     private bool closingForExit;
 
@@ -115,8 +117,11 @@ internal sealed class SettingsForm : Form
         };
     }
 
-    public void UpdatePlayers(IReadOnlyList<IMediaSession>? sessions)
+    public void UpdateLiveStatus(IReadOnlyList<IMediaSession>? sessions)
     {
+        if (lastMeterUpdate is { } updated && Stopwatch.GetElapsedTime(updated) >= TimeSpan.FromMilliseconds(750))
+            UpdateMeter(null);
+
         if (players.DroppedDown || !Visible || sessions is null)
             return;
 
@@ -257,6 +262,7 @@ internal sealed class SettingsForm : Form
 
     private void UpdateMeter(double? level)
     {
+        lastMeterUpdate = level.HasValue ? Stopwatch.GetTimestamp() : null;
         meter.Value = level.HasValue ? (int)Math.Clamp(Math.Round(level.Value + 100), 0, 100) : 0;
         meterText.Text = level.HasValue ? $"{level.Value:0} dB" : "Нет сигнала";
     }

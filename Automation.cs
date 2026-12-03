@@ -4,46 +4,49 @@ internal enum AudioState { Waiting, Loud, Quiet }
 
 internal sealed class AudioGate
 {
-    private static readonly TimeSpan MeterFreshness = TimeSpan.FromMilliseconds(750);
+    private static readonly TimeSpan MaxSampleGap = TimeSpan.FromMilliseconds(250);
+    private static readonly TimeSpan SignalLossGrace = TimeSpan.FromSeconds(6);
     private TimeSpan? lastSample;
+    private TimeSpan? disconnectedAt;
     private TimeSpan since;
     private bool loud;
 
     public void Observe(double? level, int thresholdDb, TimeSpan now)
     {
         bool above = level > thresholdDb;
-        if (lastSample is null || now - lastSample.Value > MeterFreshness || loud != above)
+        if (lastSample is null || now - lastSample.Value > MaxSampleGap || loud != above)
             since = now;
         lastSample = now;
+        disconnectedAt = null;
         loud = above;
     }
 
     public void Disconnect(TimeSpan now)
     {
-        // A stopped meter cannot keep the player's pause indefinitely.
-        if (loud)
-            since = now;
+        TimeSpan lastExpected = lastSample + MaxSampleGap ?? now;
+        disconnectedAt ??= lastExpected < now ? lastExpected : now;
         lastSample = null;
-        loud = false;
     }
 
     public void Reset(TimeSpan now)
     {
         lastSample = null;
-        since = now;
-        loud = false;
+        disconnectedAt = now;
     }
 
     public AudioState State(TimeSpan now, AppSettings settings)
     {
-        if (!loud)
-            return now - since >= TimeSpan.FromSeconds(settings.ResumeDelaySec) ? AudioState.Quiet : AudioState.Waiting;
+        if (lastSample is not { } latest || now - latest > MaxSampleGap)
+        {
+            TimeSpan? signalLostAt = disconnectedAt ?? lastSample + MaxSampleGap;
+            return signalLostAt is { } lost && now - lost >= SignalLossGrace ? AudioState.Quiet : AudioState.Waiting;
+        }
 
-        TimeSpan staleAt = lastSample!.Value + MeterFreshness;
-        if (now >= staleAt)
-            return now - staleAt >= TimeSpan.FromSeconds(settings.ResumeDelaySec) ? AudioState.Quiet : AudioState.Waiting;
+        TimeSpan observed = latest - since;
+        if (loud)
+            return observed >= TimeSpan.FromMilliseconds(settings.TriggerDelayMs) ? AudioState.Loud : AudioState.Waiting;
 
-        return lastSample.Value - since >= TimeSpan.FromMilliseconds(settings.TriggerDelayMs) ? AudioState.Loud : AudioState.Waiting;
+        return observed >= TimeSpan.FromSeconds(settings.ResumeDelaySec) ? AudioState.Quiet : AudioState.Waiting;
     }
 }
 

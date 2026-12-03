@@ -6,8 +6,10 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <Compile Include="../AppSettings.cs" Link="AppSettings.cs" />
     <Compile Include="../Automation.cs" Link="Automation.cs" />
+    <Compile Include="../MediaPolling.cs" Link="MediaPolling.cs" />
     <Compile Include="../ObsConnection.cs" Link="ObsConnection.cs" />
   </ItemGroup>
 </Project>

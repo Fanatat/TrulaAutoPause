@@ -9,7 +9,7 @@ internal sealed class TrayApplication : ApplicationContext
     private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(4);
     private readonly Stopwatch clock = Stopwatch.StartNew();
     private readonly AudioGate gate = new();
-    private readonly WindowsMedia media = new(AppFiles.Log);
+    private readonly WindowsMedia media = new();
     private readonly MusicAutomation automation = new(AppFiles.Log);
     private readonly CancellationTokenSource lifetime = new();
     private readonly ContextMenuStrip menu = new();
@@ -37,11 +37,11 @@ internal sealed class TrayApplication : ApplicationContext
         UpdateTray();
         icon.Visible = true;
 
-        uiTimer.Tick += (_, _) => form?.UpdatePlayers(media.Sessions);
+        uiTimer.Tick += (_, _) => form?.UpdateLiveStatus(media.Sessions);
         uiTimer.Start();
         AppFiles.Log("TrulaAutoPause запущена.");
         StartObs();
-        mediaTask = RefreshMediaAsync(lifetime.Token);
+        mediaTask = MediaPolling.RunAsync(media.RefreshAsync, RetryDelay, AppFiles.Log, lifetime.Token);
         automationTask = RunAutomationAsync(lifetime.Token);
         if (showSettings)
             ShowSettings();
@@ -53,8 +53,8 @@ internal sealed class TrayApplication : ApplicationContext
             return;
 
         form ??= new SettingsForm(() => settings, ApplySettings);
-        form.UpdatePlayers(media.Sessions);
         form.Show();
+        form.UpdateLiveStatus(media.Sessions);
         form.Activate();
     }
 
@@ -142,21 +142,6 @@ internal sealed class TrayApplication : ApplicationContext
     {
         double? level = ObsConnection.FindPeakDb(inputs, settings.Input);
         gate.Observe(level, settings.ThresholdDb, clock.Elapsed);
-    }
-
-    private async Task RefreshMediaAsync(CancellationToken token)
-    {
-        try
-        {
-            while (true)
-            {
-                await media.RefreshAsync(token);
-                await Task.Delay(RetryDelay, token);
-            }
-        }
-        catch (Exception) when (token.IsCancellationRequested)
-        {
-        }
     }
 
     private async Task RunAutomationAsync(CancellationToken token)

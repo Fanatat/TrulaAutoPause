@@ -2,7 +2,7 @@ using Windows.Media.Control;
 
 namespace TrulaAutoPause;
 
-internal sealed class WindowsMedia(Action<string> log)
+internal sealed class WindowsMedia
 {
     private static readonly TimeSpan OperationTimeout = TimeSpan.FromSeconds(3);
     private GlobalSystemMediaTransportControlsSessionManager? manager;
@@ -14,25 +14,34 @@ internal sealed class WindowsMedia(Action<string> log)
     {
         try
         {
-            if (manager is null)
-            {
-                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                deadline.CancelAfter(OperationTimeout);
-                manager = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync().AsTask(deadline.Token);
-            }
-
-            previous = manager.GetSessions()
-                .Select(session => previous.FirstOrDefault(entry => entry.Native.Equals(session)) ?? new Session(session))
-                .ToArray();
+            (manager, previous) = await Task.Run(() => ReadSessionsAsync(cancellationToken), cancellationToken)
+                .WaitAsync(cancellationToken);
             Sessions = previous;
         }
-        catch (Exception error) when (!cancellationToken.IsCancellationRequested)
+        catch
         {
-            if (Sessions is not null || manager is not null)
-                log($"Список медиасессий Windows временно недоступен ({error.GetType().Name}).");
             manager = null;
             Sessions = null;
+            throw;
         }
+    }
+
+    private async Task<(GlobalSystemMediaTransportControlsSessionManager Manager, Session[] Sessions)> ReadSessionsAsync(
+        CancellationToken cancellationToken)
+    {
+        var current = manager;
+        if (current is null)
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(OperationTimeout);
+            current = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync().AsTask(deadline.Token);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        var sessions = current.GetSessions()
+            .Select(session => previous.FirstOrDefault(entry => entry.Native.Equals(session)) ?? new Session(session))
+            .ToArray();
+        return (current, sessions);
     }
 
     private sealed class Session(GlobalSystemMediaTransportControlsSession native) : IMediaSession

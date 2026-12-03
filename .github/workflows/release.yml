@@ -21,6 +21,8 @@ jobs:
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '8.0.x'
+      - name: Run automation and OBS checks
+        run: dotnet run --project checks/Checks.csproj -c Release
       - name: Build Windows x64 executable
         run: >-
           dotnet publish TrulaAutoPause.csproj -c Release -r win-x64 --self-contained true
