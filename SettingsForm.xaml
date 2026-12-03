@@ -78,11 +78,11 @@
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="82"/>
+                                <RowDefinition Height="76"/>
                                 <RowDefinition Height="32"/>
                             </Grid.RowDefinitions>
                             <TextBlock Grid.ColumnSpan="2" FontSize="18" FontWeight="SemiBold"
-                                       Text="OBS Studio" Margin="0,0,0,13"/>
+                                       Text="OBS Studio" Margin="0,0,0,10"/>
                             <Border x:Name="connectionBadge" Grid.Column="1" Grid.ColumnSpan="2"
                                     HorizontalAlignment="Right" VerticalAlignment="Top"
                                     Padding="9,3" CornerRadius="12" Background="{StaticResource WaitingBackground}">
@@ -172,9 +172,9 @@
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="36"/>
-                                <RowDefinition Height="36"/>
-                                <RowDefinition Height="36"/>
+                                <RowDefinition Height="34"/>
+                                <RowDefinition Height="34"/>
+                                <RowDefinition Height="34"/>
                             </Grid.RowDefinitions>
                             <TextBlock Grid.ColumnSpan="3" FontSize="18" FontWeight="SemiBold"
                                        Text="Автопауза" Margin="0,0,0,12"/>

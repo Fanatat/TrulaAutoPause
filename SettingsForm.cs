@@ -14,7 +14,7 @@ namespace TrulaAutoPause;
 
 internal sealed partial class SettingsForm : Window
 {
-    private const string ObsHelp = "Откройте OBS → Инструменты → Настройки сервера WebSocket → включите сервер.";
+    private const string ObsHelp = "Включите сервер в OBS через «Инструменты → Настройки сервера WebSocket».";
     private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(4);
     private readonly Func<AppSettings> currentSettings;
     private readonly Func<AppSettings, string?> saveSettings;
@@ -364,7 +364,7 @@ internal sealed partial class SettingsForm : Window
                     }
                     catch (Exception error) when (!token.IsCancellationRequested)
                     {
-                        SetConnectionStatus(ConnectionState.Offline, $"{ObsConnection.Describe(error)}{Environment.NewLine}{ObsHelp}");
+                        SetConnectionStatus(ConnectionState.Offline, $"{ObsConnection.Describe(error)} {ObsHelp}");
                         UpdateMeter(null);
                     }
                     await Task.Delay(RetryDelay, token);
