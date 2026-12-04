@@ -25,10 +25,22 @@ jobs:
       - name: Run automation and OBS checks
         run: dotnet run --project checks/Checks.csproj -c Release
       - name: Build Windows x64 executable
-        run: >-
-          dotnet publish TrulaAutoPause.csproj -c Release -r win-x64 --self-contained true
-          -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
-          -p:EnableWindowsTargeting=true -p:DebugType=None -o dist
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          $publishArgs = @(
+            'TrulaAutoPause.csproj', '-c', 'Release', '-r', 'win-x64', '--self-contained', 'true',
+            '-p:PublishSingleFile=true', '-p:IncludeNativeLibrariesForSelfExtract=true',
+            '-p:EnableWindowsTargeting=true', '-p:DebugType=None', '-o', 'dist'
+          )
+          if ($env:RELEASE_TAG) {
+            if ($env:RELEASE_TAG -cnotmatch '^v[0-9]+(?:\.[0-9]+)*(?:-[0-9A-Za-z.-]+)?$') {
+              throw "Expected a version tag, got $env:RELEASE_TAG."
+            }
+            $publishArgs += "-p:Version=$($env:RELEASE_TAG.Substring(1))"
+          }
+          dotnet publish @publishArgs
       - name: Check settings window
         timeout-minutes: 2
         shell: powershell
@@ -45,4 +57,50 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
-        run: gh release create "$env:RELEASE_TAG" dist/TrulaAutoPause.exe --verify-tag --generate-notes
+        run: |
+          $assetName = "TrulaAutoPause-$env:RELEASE_TAG.exe"
+          Rename-Item -LiteralPath 'dist/TrulaAutoPause.exe' -NewName $assetName
+          gh release create "$env:RELEASE_TAG" "dist/$assetName" --verify-tag --generate-notes
+      - name: Update README download link
+        if: startsWith(github.ref, 'refs/tags/v') || github.ref_name == github.event.repository.default_branch
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          $repository = "repos/$env:GITHUB_REPOSITORY"
+          $branch = [uri]::EscapeDataString($env:DEFAULT_BRANCH)
+          $reference = [regex]'(?m)^\[download-exe\]: [^\r\n]+'
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            $readme = gh api "$repository/contents/README.md?ref=$branch" | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0) { throw 'Could not read README.md.' }
+            $latest = gh api "$repository/releases/latest" | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0) { throw 'Could not read the latest release.' }
+            $assetName = "TrulaAutoPause-$($latest.tag_name).exe"
+            $asset = $latest.assets | Where-Object name -ceq $assetName | Select-Object -First 1
+            if (!$asset) {
+              Write-Output "The latest release does not have $assetName yet."
+              return
+            }
+
+            $original = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($readme.content))
+            if ($reference.Matches($original).Count -ne 1) { throw 'Expected one download-exe reference in README.md.' }
+            $updated = $reference.Replace($original, "[download-exe]: $($asset.browser_download_url)")
+            if ($updated -ceq $original) {
+              Write-Output "README already links to $assetName."
+              return
+            }
+
+            @{
+              branch = $env:DEFAULT_BRANCH
+              message = "Update download link to $($latest.tag_name)"
+              sha = $readme.sha
+              content = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($updated))
+            } | ConvertTo-Json -Compress | gh api "$repository/contents/README.md" --method PUT --input - --silent
+            if ($LASTEXITCODE -eq 0) {
+              Write-Output "README now links to $assetName."
+              return
+            }
+            Start-Sleep -Seconds 1
+          }
+          throw 'Could not update the README download link.'

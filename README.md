@@ -2,7 +2,7 @@
 
 Ставит Яндекс Музыку на паузу, пока в OBS звучит заказ из Trula, и возвращает музыку после заказа. Для Windows 10/11 x64 и OBS Studio 28+.
 
-**[Скачать TrulaAutoPause.exe](https://github.com/Fanatat/trulo_vs_yandex/releases/latest/download/TrulaAutoPause.exe)**
+**[Скачать TrulaAutoPause.exe][download-exe]**
 
 ## Запуск за 3 шага
 
@@ -51,3 +51,5 @@
 Проверки можно запустить командой `dotnet run --project checks/Checks.csproj -c Release`. Тег `v*` запускает проверки, сборку Windows x64 и публикацию exe в GitHub Releases.
 
 </details>
+
+[download-exe]: https://github.com/Fanatat/trulo_vs_yandex/releases/latest/download/TrulaAutoPause.exe
