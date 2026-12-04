@@ -52,4 +52,4 @@
 
 </details>
 
-[download-exe]: https://github.com/Fanatat/trulo_vs_yandex/releases/latest/download/TrulaAutoPause.exe
+[download-exe]: https://github.com/Fanatat/trulo_vs_yandex/releases/download/v0.4.0/TrulaAutoPause-v0.4.0.exe
