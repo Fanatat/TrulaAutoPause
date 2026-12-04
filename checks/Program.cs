@@ -12,6 +12,7 @@ CheckMeterTiming();
 CheckSettingsAndMeters();
 #if WINDOWS
 CheckProtectedConfig();
+CheckProblemHistory();
 CheckWindowsAudio();
 #endif
 await CheckMediaPollingAsync();
@@ -87,6 +88,28 @@ static void CheckProtectedConfig()
         AppFiles.Save(path, saved with { Password = "", ProtectedPassword = null });
         Require(AppFiles.Load(path).Password == "", "clearing the password restored the old value");
         Console.WriteLine("OK: миграция и защита пароля OBS через Windows DPAPI.");
+    }
+    finally
+    {
+        folder.Delete(recursive: true);
+    }
+}
+
+static void CheckProblemHistory()
+{
+    DirectoryInfo folder = Directory.CreateTempSubdirectory("trula-problems-");
+    string path = Path.Combine(folder.FullName, "app.log");
+    try
+    {
+        Require(AppFiles.ReadRecentProblems(path).Length == 0, "missing log did not show an empty history");
+        const string time = "2026-12-04 12:00:00 +03:00";
+        File.WriteAllLines(path, Enumerable.Range(1, 21).Select(index => $"{time}  Сбой: Сообщение {index}"));
+        File.AppendAllLines(path, [$"{time}  Подключено к OBS."]);
+
+        ProblemNotice[] recent = AppFiles.ReadRecentProblems(path);
+        Require(recent.Length == 20 && recent[0] == new ProblemNotice(time, "Сообщение 21") &&
+            recent[^1].Message == "Сообщение 2", "problem history did not retain the 20 most recent failures in order");
+        Console.WriteLine("OK: сохранённая история сбоев.");
     }
     finally
     {

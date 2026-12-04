@@ -70,16 +70,38 @@
                             <ColumnDefinition Width="126"/>
                         </Grid.ColumnDefinitions>
                         <Grid.RowDefinitions>
-                            <RowDefinition Height="27"/>
+                            <RowDefinition Height="34"/>
                             <RowDefinition Height="29"/>
                             <RowDefinition Height="29"/>
                         </Grid.RowDefinitions>
-                        <TextBlock Text="Уровень звука" Grid.ColumnSpan="2" FontWeight="SemiBold"/>
-                        <Border x:Name="connectionBadge" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Top"
-                                Padding="9,3" CornerRadius="12" Background="{StaticResource WaitingBackground}">
-                            <TextBlock x:Name="connectionBadgeText" Text="Не подключено" FontSize="12"
-                                       Foreground="{StaticResource MutedText}"/>
-                        </Border>
+                        <DockPanel Grid.ColumnSpan="3" LastChildFill="True">
+                            <Border x:Name="connectionBadge" DockPanel.Dock="Right" VerticalAlignment="Center"
+                                    Padding="9,3" CornerRadius="12" Background="{StaticResource WaitingBackground}">
+                                <TextBlock x:Name="connectionBadgeText" Text="Не подключено" FontSize="12"
+                                           Foreground="{StaticResource MutedText}"/>
+                            </Border>
+                            <Button x:Name="notificationsEntry" DockPanel.Dock="Right" Content="Уведомления"
+                                    Click="ShowNotificationsPage" Margin="8,0" Padding="9,3" MinHeight="28"
+                                    VerticalAlignment="Center" AutomationProperties.AutomationId="OpenNotifications"
+                                    ToolTip="Посмотреть последние сбои и настроить уведомления Windows"/>
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="Автоматика" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                                <ToggleButton x:Name="automationToggle" AutomationProperties.AutomationId="AutomationToggle"
+                                              AutomationProperties.Name="Автоматика"
+                                              ToolTip="Включает и выключает автоматическую паузу и приглушение">
+                                    <ToggleButton.Style>
+                                        <Style TargetType="ToggleButton" BasedOn="{StaticResource Switch}">
+                                            <Setter Property="Content" Value="Выключена"/>
+                                            <Style.Triggers>
+                                                <Trigger Property="IsChecked" Value="True">
+                                                    <Setter Property="Content" Value="Включена"/>
+                                                </Trigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </ToggleButton.Style>
+                                </ToggleButton>
+                            </StackPanel>
+                        </DockPanel>
                         <TextBlock Grid.Row="1" Text="Макс. уровень" Style="{StaticResource FieldLabel}"/>
                         <Grid Grid.Row="1" Grid.Column="1" x:Name="meterFrame" Height="19" VerticalAlignment="Center">
                             <ProgressBar x:Name="meter" MinHeight="11" Maximum="100"
@@ -97,6 +119,7 @@
                     </Grid>
                 </Border>
 
+                <Grid>
                 <TabControl x:Name="tabs" Style="{StaticResource SettingsTabs}">
                     <TabItem x:Name="connectionTab" Header="Подключение" Style="{StaticResource SettingsTab}"
                              AutomationProperties.AutomationId="ConnectionTab">
@@ -149,15 +172,6 @@
                                         </Border>
                                     </Grid>
                                 </Border>
-                                <WrapPanel Margin="2,0,0,4">
-                                    <StackPanel Orientation="Horizontal" Margin="0,0,18,4">
-                                        <TextBlock Style="{StaticResource FieldLabel}" Text="Горячая клавиша"/>
-                                        <ComboBox x:Name="hotkeys" Width="130" ItemTemplate="{StaticResource ChoiceText}"
-                                                  AutomationProperties.Name="Горячая клавиша"/>
-                                    </StackPanel>
-                                    <ToggleButton x:Name="notifications" Style="{StaticResource Switch}" Content="Уведомлять о сбоях"
-                                                  Margin="0,0,0,4"/>
-                                </WrapPanel>
                                 <ToggleButton x:Name="startup" Style="{StaticResource Switch}" Content="Запускать вместе с Windows"
                                               HorizontalAlignment="Left" Margin="2,0,0,0"/>
                             </StackPanel>
@@ -294,11 +308,74 @@
                                                 AutomationProperties.Name="Задержка возврата в секундах"/>
                                         <TextBlock Grid.Row="1" Grid.Column="2" x:Name="resumeValue" Margin="9,0,0,0" VerticalAlignment="Center"/>
                                     </Grid>
+                                    <Border BorderBrush="{StaticResource Outline}" BorderThickness="0,1,0,0"
+                                            Margin="0,10,0,0" Padding="0,10,0,0">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="138"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Margin="0,0,8,0" VerticalAlignment="Center">
+                                                <TextBlock Text="Включать и выключать автоматику с клавиатуры" TextWrapping="Wrap"/>
+                                                <TextBlock x:Name="shortcutStatus" Foreground="{StaticResource MutedText}"
+                                                           FontSize="12" TextWrapping="Wrap"/>
+                                            </StackPanel>
+                                            <ComboBox x:Name="hotkeys" Grid.Column="1" ItemTemplate="{StaticResource ChoiceText}"
+                                                      VerticalAlignment="Center" AutomationProperties.AutomationId="AutomationShortcut"
+                                                      AutomationProperties.Name="Сочетание для включения и выключения автоматики"/>
+                                        </Grid>
+                                    </Border>
                                 </StackPanel>
                             </Border>
                         </ScrollViewer>
                     </TabItem>
                 </TabControl>
+                    <Border x:Name="notificationsPage" Style="{StaticResource SectionCard}" Visibility="Collapsed"
+                            Margin="0" Padding="14">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="*"/>
+                            </Grid.RowDefinitions>
+                            <DockPanel Margin="0,0,0,10">
+                                <Button x:Name="notificationsBack" DockPanel.Dock="Right" Content="Назад"
+                                        Click="CloseNotificationsPage" AutomationProperties.AutomationId="BackFromNotifications"/>
+                                <TextBlock Text="Уведомления о сбоях" FontSize="17" FontWeight="SemiBold"
+                                           VerticalAlignment="Center" AutomationProperties.AutomationId="NotificationsHeading"/>
+                            </DockPanel>
+                            <ToggleButton x:Name="notifications" Grid.Row="1" Style="{StaticResource Switch}"
+                                          Content="Всплывающие уведомления Windows" HorizontalAlignment="Left"
+                                          AutomationProperties.AutomationId="NotificationPopups"/>
+                            <TextBlock Grid.Row="2" Margin="0,4,0,10" Foreground="{StaticResource MutedText}"
+                                       Text="Сообщения появляются рядом с часами. История сбоев сохраняется здесь независимо от этой настройки."
+                                       TextWrapping="Wrap"/>
+                            <TextBlock Grid.Row="3" Text="Последние сбои" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                            <Border Grid.Row="4" Background="{StaticResource InsetBackground}" CornerRadius="7" Padding="9">
+                                <Grid>
+                                    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                        <ItemsControl x:Name="problemHistory" AutomationProperties.AutomationId="ProblemHistory">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <StackPanel Margin="0,0,0,8">
+                                                        <TextBlock Text="{Binding Time}" FontSize="12"
+                                                                   Foreground="{StaticResource MutedText}"/>
+                                                        <TextBlock Text="{Binding Message}" TextWrapping="Wrap"/>
+                                                    </StackPanel>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </ScrollViewer>
+                                    <TextBlock x:Name="noProblems" Text="Сбоев пока нет" VerticalAlignment="Center"
+                                               HorizontalAlignment="Center" Foreground="{StaticResource MutedText}"
+                                               IsHitTestVisible="False"/>
+                                </Grid>
+                            </Border>
+                        </Grid>
+                    </Border>
+                </Grid>
             </DockPanel>
             <Border Grid.Row="2" Padding="14,9" Background="{StaticResource HeaderBackground}"
                     BorderBrush="{StaticResource Outline}" BorderThickness="0,1,0,0">
@@ -314,7 +391,7 @@
                                    AutomationProperties.LiveSetting="Polite"/>
                     </StackPanel>
                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Bottom">
-                        <Button Content="Сохранить" Style="{StaticResource AccentButton}" IsDefault="True"
+                        <Button x:Name="saveButton" Content="Сохранить" Style="{StaticResource AccentButton}" IsDefault="True"
                                 Click="SaveSettings" Margin="0,0,8,0"/>
                         <Button Content="Закрыть" Click="CloseSettings"/>
                     </StackPanel>

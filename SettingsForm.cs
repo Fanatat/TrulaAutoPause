@@ -26,13 +26,14 @@ internal sealed partial class SettingsForm : Window
     private long? lastMeterUpdate;
     private double? lastLevel;
     private string[] playerIds = [];
+    private int registeredHotkey;
     private bool audioScanInProgress;
     private bool passwordEdited;
     private bool passwordShown;
     private bool closingForExit;
 
     public SettingsForm(Func<AppSettings> currentSettings, Func<AppSettings, string?> saveSettings,
-        Func<AppSettings, Task<string>> checkPlayer)
+        Func<AppSettings, Task<string>> checkPlayer, Action<bool> setAutomationEnabled, Action<bool> setProblemNotifications)
     {
         this.currentSettings = currentSettings;
         this.saveSettings = saveSettings;
@@ -49,6 +50,7 @@ internal sealed partial class SettingsForm : Window
         threshold.Value = settings.ThresholdDb;
         resume.Value = settings.ResumeDelaySec;
         trigger.Text = settings.TriggerDelayMs.ToString(CultureInfo.InvariantCulture);
+        automationToggle.IsChecked = settings.AutomationEnabled;
         notifications.IsChecked = settings.NotifyProblems;
         sceneMode.Items.Add(new Option<SceneFilter>(SceneFilter.All, "Все сцены"));
         sceneMode.Items.Add(new Option<SceneFilter>(SceneFilter.AllowList, "Только отмеченные"));
@@ -96,6 +98,18 @@ internal sealed partial class SettingsForm : Window
                 OnPasswordEdited();
         };
         inputs.SelectionChanged += (_, _) => UpdateMeter(null);
+        automationToggle.Checked += (_, _) => setAutomationEnabled(true);
+        automationToggle.Unchecked += (_, _) => setAutomationEnabled(false);
+        notifications.Checked += (_, _) => setProblemNotifications(true);
+        notifications.Unchecked += (_, _) => setProblemNotifications(false);
+        hotkeys.SelectionChanged += (_, _) => UpdateShortcutStatus(currentSettings());
+        PreviewKeyDown += (_, args) =>
+        {
+            if (args.Key != System.Windows.Input.Key.Escape || !notificationsPage.IsVisible)
+                return;
+            ReturnFromNotifications();
+            args.Handled = true;
+        };
         sceneMode.SelectionChanged += (_, _) => scenes.IsEnabled = SelectedSceneFilter != SceneFilter.All;
         playbackMode.SelectionChanged += async (_, _) =>
         {
@@ -144,20 +158,29 @@ internal sealed partial class SettingsForm : Window
         }
     }
 
-    public void Open()
+    public void Open(bool showNotifications)
     {
         if (!IsVisible)
             Show();
         if (WindowState == WindowState.Minimized)
             WindowState = WindowState.Normal;
+        if (showNotifications)
+            OpenNotifications();
+        else if (notificationsPage.IsVisible)
+            ReturnFromNotifications();
         Activate();
     }
 
-    public void UpdateLiveStatus(IReadOnlyList<IMediaSession>? sessions, string status)
+    public void UpdateLiveStatus(IReadOnlyList<IMediaSession>? sessions, string status, int activeHotkey)
     {
         if (!IsVisible)
             return;
-        liveStatus.Text = status;
+        AppSettings settings = currentSettings();
+        automationToggle.IsChecked = settings.AutomationEnabled;
+        notifications.IsChecked = settings.NotifyProblems;
+        liveStatus.Text = settings.AutomationEnabled ? status : "";
+        registeredHotkey = activeHotkey;
+        UpdateShortcutStatus(settings);
         if (lastMeterUpdate is { } updated && Stopwatch.GetElapsedTime(updated) >= TimeSpan.FromMilliseconds(750))
             UpdateMeter(null);
         if (players.IsDropDownOpen || sessions is null)
@@ -170,6 +193,51 @@ internal sealed partial class SettingsForm : Window
 
         playerIds = ids;
         FillPlayers(ids, SelectedPlayer);
+    }
+
+    private void OpenNotifications()
+    {
+        SetPasswordVisibility(false);
+        tabs.Visibility = Visibility.Collapsed;
+        notificationsPage.Visibility = Visibility.Visible;
+        saveButton.Visibility = Visibility.Collapsed;
+        RefreshProblemHistory();
+        notificationsBack.Focus();
+    }
+
+    public void RefreshProblemHistory()
+    {
+        if (!notificationsPage.IsVisible)
+            return;
+
+        ProblemNotice[] recent = AppFiles.ReadRecentProblems();
+        problemHistory.ItemsSource = recent;
+        noProblems.Visibility = recent.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void ShowNotificationsPage(object sender, RoutedEventArgs e) => OpenNotifications();
+
+    private void CloseNotificationsPage(object sender, RoutedEventArgs e) => ReturnFromNotifications();
+
+    private void ReturnFromNotifications()
+    {
+        notificationsPage.Visibility = Visibility.Collapsed;
+        saveButton.Visibility = Visibility.Visible;
+        tabs.Visibility = Visibility.Visible;
+        notificationsEntry.Focus();
+    }
+
+    private int SelectedHotkey => (hotkeys.SelectedItem as HotkeyChoice)?.FunctionKey ?? 0;
+
+    private void UpdateShortcutStatus(AppSettings settings)
+    {
+        string status = SelectedHotkey != settings.ToggleHotkey ? "Применится после сохранения."
+            : settings.ToggleHotkey == 0 ? ""
+            : registeredHotkey == settings.ToggleHotkey ? "Работает и в трее."
+            : "Сочетание занято. Выберите другое.";
+        if (shortcutStatus.Text != status)
+            shortcutStatus.Text = status;
+        shortcutStatus.Visibility = status.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
     }
 
     public void CloseForExit()
@@ -369,8 +437,7 @@ internal sealed partial class SettingsForm : Window
                 ThresholdDb = (int)threshold.Value,
                 TriggerDelayMs = triggerDelay,
                 ResumeDelaySec = (int)resume.Value,
-                ToggleHotkey = (hotkeys.SelectedItem as HotkeyChoice)?.FunctionKey ?? 0,
-                NotifyProblems = notifications.IsChecked == true
+                ToggleHotkey = SelectedHotkey
             });
             passwordEdited = false;
         }
@@ -581,6 +648,6 @@ internal sealed partial class SettingsForm : Window
 
     private sealed record HotkeyChoice(int FunctionKey)
     {
-        public override string ToString() => FunctionKey == 0 ? "Выключена" : $"Ctrl+Alt+F{FunctionKey}";
+        public override string ToString() => FunctionKey == 0 ? "Без сочетания" : $"Ctrl+Alt+F{FunctionKey}";
     }
 }

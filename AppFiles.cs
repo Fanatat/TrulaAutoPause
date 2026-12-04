@@ -7,9 +7,13 @@ using Microsoft.Win32;
 
 namespace TrulaAutoPause;
 
+internal sealed record ProblemNotice(string Time, string Message);
+
 internal static class AppFiles
 {
     private const int LogLimitBytes = 2 * 1024 * 1024;
+    private const int ProblemHistoryLimit = 20;
+    private const string ProblemMarker = "Сбой: ";
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string RunValue = "TrulaAutoPause";
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
@@ -17,6 +21,7 @@ internal static class AppFiles
     public static string DirectoryPath { get; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TrulaAutoPause");
     private static string ConfigPath => Path.Combine(DirectoryPath, "config.json");
+    private static string LogPath => Path.Combine(DirectoryPath, "app.log");
     private static string StartupCommand => $"\"{Application.ExecutablePath}\" --tray";
 
     public static AppSettings Load() => Load(ConfigPath);
@@ -112,9 +117,8 @@ internal static class AppFiles
         try
         {
             Directory.CreateDirectory(DirectoryPath);
-            string path = Path.Combine(DirectoryPath, "app.log");
             byte[] line = Encoding.UTF8.GetBytes($"{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}  {message}{Environment.NewLine}");
-            using var log = new FileStream(path, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read);
+            using var log = new FileStream(LogPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read);
             if (log.Length + line.Length > LogLimitBytes)
                 log.SetLength(0);
             log.Seek(0, SeekOrigin.End);
@@ -123,6 +127,35 @@ internal static class AppFiles
         catch (Exception error) when (IsStorageError(error))
         {
             // A read-only profile must not stop audio monitoring.
+        }
+    }
+
+    public static void LogProblem(string message) => Log(ProblemMarker + message);
+
+    public static ProblemNotice[] ReadRecentProblems() => ReadRecentProblems(LogPath);
+
+    internal static ProblemNotice[] ReadRecentProblems(string path)
+    {
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+            var recent = new Queue<ProblemNotice>(ProblemHistoryLimit);
+            while (reader.ReadLine() is { } line)
+            {
+                int separator = line.IndexOf("  ", StringComparison.Ordinal);
+                if (separator < 0 || !line.AsSpan(separator + 2).StartsWith(ProblemMarker, StringComparison.Ordinal))
+                    continue;
+
+                if (recent.Count == ProblemHistoryLimit)
+                    recent.Dequeue();
+                recent.Enqueue(new ProblemNotice(line[..separator], line[(separator + 2 + ProblemMarker.Length)..]));
+            }
+            return recent.Reverse().ToArray();
+        }
+        catch (Exception error) when (IsStorageError(error))
+        {
+            return [];
         }
     }
 

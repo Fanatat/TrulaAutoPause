@@ -33,6 +33,25 @@ try {
 
     $window = [Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
     Wait-Until { $null -ne (Find-Control $window 'PasswordReveal') } 'The password control did not load.'
+    $automation = (Find-Control $window 'AutomationToggle').GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
+    $initialAutomation = $automation.Current.ToggleState
+    $automation.Toggle()
+    Wait-Until { $automation.Current.ToggleState -ne $initialAutomation } 'The automation switch did not change state.'
+    $automation.Toggle()
+    Wait-Until { $automation.Current.ToggleState -eq $initialAutomation } 'The automation switch did not restore its state.'
+
+    $openNotices = Find-Control $window 'OpenNotifications'
+    $openNotices.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    Wait-Until { $null -ne (Find-Control $window 'NotificationsHeading') } 'Notifications did not open.'
+    $popups = (Find-Control $window 'NotificationPopups').GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
+    $initialPopups = $popups.Current.ToggleState
+    $popups.Toggle()
+    Wait-Until { $popups.Current.ToggleState -ne $initialPopups } 'The notification switch did not change state.'
+    $popups.Toggle()
+    Wait-Until { $popups.Current.ToggleState -eq $initialPopups } 'The notification switch did not restore its state.'
+    (Find-Control $window 'BackFromNotifications').GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    Wait-Until { $null -ne (Find-Control $window 'PasswordReveal') } 'Returning from notifications did not restore the settings tab.'
+
     $masked = Find-Control $window 'PasswordMasked'
     if (!$masked -or !$masked.Current.IsPassword) { throw 'The password was not masked initially.' }
 
@@ -67,13 +86,11 @@ try {
         } "Switching to $($page[0]) did not display its settings."
     }
 
+    $shortcut = Find-Control $window 'AutomationShortcut'
+    if (!$shortcut -or $shortcut.Current.IsOffscreen) { throw 'The automation shortcut is missing from the Automation tab.' }
+
     if ($Screenshot) {
-        $signalTab = Find-Control $window 'SignalTab'
-        $signalTab.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
-        Wait-Until {
-            $content = Find-Control $window 'ObsInputs'
-            $content -and !$content.Current.IsOffscreen
-        } 'The Signal tab did not become visible for the screenshot.'
+        $selectedTab = Find-Control $window 'AutomationTab'
         Start-Sleep -Milliseconds 200
 
         Add-Type @'
@@ -103,7 +120,7 @@ public static class SettingsCapture
             }
             $bitmap.Save($Screenshot, [Drawing.Imaging.ImageFormat]::Png)
 
-            $tabBounds = $signalTab.Current.BoundingRectangle
+            $tabBounds = $selectedTab.Current.BoundingRectangle
             $right = [int]($tabBounds.Right - $bounds.Left)
             $middle = [int]($tabBounds.Top - $bounds.Top + $tabBounds.Height / 2)
             $hasRightBorder = $false
@@ -132,7 +149,7 @@ public static class SettingsCapture
         if ($app.HasExited) { throw 'Closing settings also exited the tray application.' }
         $app.MainWindowHandle -eq [IntPtr]::Zero
     } 'Closing settings did not hide the window.'
-    Write-Output 'OK: setup tab order, complete selected tab outline, password reveal and close to tray.'
+    Write-Output 'OK: automation switch, shortcut location, notifications, tab outline, password reveal and close to tray.'
 }
 finally {
     if (!$app.HasExited) {

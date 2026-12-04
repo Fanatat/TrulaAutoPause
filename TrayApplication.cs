@@ -28,6 +28,7 @@ internal sealed class TrayApplication : ApplicationContext
     private Task<string>? playerTest;
     private string? obsProblem;
     private string? displayedProblem;
+    private string? observedProblem;
     private ObsInput? programScene;
     private bool connected;
     private bool mediaOperationFailed;
@@ -40,18 +41,20 @@ internal sealed class TrayApplication : ApplicationContext
         menu.Items.Add(playerItem);
         menu.Items.Add("Переподключиться к OBS", null, (_, _) => { if (!exiting) StartObs(); });
         menu.Items.Add("Настройки", null, (_, _) => ShowSettings());
+        menu.Items.Add("Уведомления", null, (_, _) => ShowNotifications());
         menu.Items.Add("Открыть папку с логами", null, (_, _) => OpenLogDirectory());
         menu.Items.Add("Открыть страницу обновлений", null, (_, _) => OpenReleasePage());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Выход", null, async (_, _) => await ExitAsync());
         icon = new NotifyIcon { ContextMenuStrip = menu };
         icon.DoubleClick += (_, _) => ShowSettings();
+        icon.BalloonTipClicked += (_, _) => ShowNotifications();
         hotkey = new GlobalHotkey(ToggleAutomation);
         ConfigureHotkey();
 
         uiTimer.Tick += (_, _) =>
         {
-            form?.UpdateLiveStatus(media.Sessions, AutomationStatus());
+            RefreshSettingsWindow();
             UpdateTray();
         };
         uiTimer.Start();
@@ -72,15 +75,19 @@ internal sealed class TrayApplication : ApplicationContext
             ShowSettings();
     }
 
-    private void ShowSettings()
+    private void ShowSettings(bool showNotifications = false)
     {
         if (exiting)
             return;
 
-        form ??= new SettingsForm(() => settings, ApplySettings, TestPlayerAsync);
-        form.Open();
-        form.UpdateLiveStatus(media.Sessions, AutomationStatus());
+        form ??= new SettingsForm(() => settings, ApplySettings, TestPlayerAsync, SetAutomationEnabled, SetProblemNotifications);
+        form.Open(showNotifications);
+        RefreshSettingsWindow();
     }
+
+    private void ShowNotifications() => ShowSettings(showNotifications: true);
+
+    private void RefreshSettingsWindow() => form?.UpdateLiveStatus(media.Sessions, AutomationStatus(), hotkey.ActiveKey);
 
     private string? ApplySettings(AppSettings updated)
     {
@@ -88,6 +95,7 @@ internal sealed class TrayApplication : ApplicationContext
         UseSettings(updated);
         string? problem = ConfigureHotkey();
         UpdateTray();
+        RefreshSettingsWindow();
         return problem;
     }
 
@@ -125,20 +133,34 @@ internal sealed class TrayApplication : ApplicationContext
         return message;
     }
 
-    private void ToggleAutomation()
-    {
-        if (exiting)
-            return;
+    private void ToggleAutomation() => SetAutomationEnabled(!settings.AutomationEnabled);
 
-        UseSettings(settings with { AutomationEnabled = !settings.AutomationEnabled });
+    private void SetAutomationEnabled(bool enabled)
+    {
+        if (!exiting && enabled != settings.AutomationEnabled)
+            ApplyQuickSetting(settings with { AutomationEnabled = enabled },
+                "Режим автоматики изменён. Не удалось сохранить его для следующего запуска.");
+    }
+
+    private void SetProblemNotifications(bool enabled)
+    {
+        if (!exiting && enabled != settings.NotifyProblems)
+            ApplyQuickSetting(settings with { NotifyProblems = enabled },
+                "Уведомления настроены. Не удалось сохранить настройку для следующего запуска.");
+    }
+
+    private void ApplyQuickSetting(AppSettings updated, string unsavedMessage)
+    {
+        UseSettings(updated);
         try
         {
-            AppFiles.Save(settings);
+            AppFiles.Save(updated);
         }
         catch (Exception error) when (AppFiles.IsStorageError(error))
         {
-            ReportStorageProblem("Режим автоматики изменён. Не удалось сохранить его для следующего запуска.", error);
+            ReportStorageProblem(unsavedMessage, error);
         }
+        RefreshSettingsWindow();
     }
 
     private Task<string> TestPlayerAsync(AppSettings preview)
@@ -278,6 +300,12 @@ internal sealed class TrayApplication : ApplicationContext
         if (icon.Icon != nextIcon)
             icon.Icon = nextIcon;
 
+        if (problem != observedProblem)
+        {
+            observedProblem = problem;
+            if (problem is not null)
+                RecordProblem(problem);
+        }
         if (settings.NotifyProblems && icon.Visible && problem is not null && problem != displayedProblem)
             icon.ShowBalloonTip(4000, "TrulaAutoPause", problem, ToolTipIcon.Warning);
         displayedProblem = problem;
@@ -361,7 +389,15 @@ internal sealed class TrayApplication : ApplicationContext
     private void ReportStorageProblem(string message, Exception error)
     {
         AppFiles.Log($"{message} ({error.GetType().Name})");
-        icon.ShowBalloonTip(3000, "TrulaAutoPause", message, ToolTipIcon.Warning);
+        RecordProblem(message);
+        if (settings.NotifyProblems)
+            icon.ShowBalloonTip(3000, "TrulaAutoPause", message, ToolTipIcon.Warning);
+    }
+
+    private void RecordProblem(string message)
+    {
+        AppFiles.LogProblem(message);
+        form?.RefreshProblemHistory();
     }
 
     private async Task ExitAsync()
