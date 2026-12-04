@@ -11,10 +11,12 @@ internal sealed class TrayApplication : ApplicationContext
     private readonly Stopwatch clock = Stopwatch.StartNew();
     private readonly AudioGate gate = new();
     private readonly WindowsMedia media = new();
-    private readonly MusicAutomation automation = new(AppFiles.Log);
+    private readonly MusicAutomation automation = new(AppFiles.Log, WindowsAudio.Open);
     private readonly CancellationTokenSource lifetime = new();
     private readonly ContextMenuStrip menu = new();
     private readonly ToolStripMenuItem automationItem;
+    private readonly ToolStripMenuItem playerItem = new() { Enabled = false };
+    private readonly TrayIcons trayIcons = new();
     private readonly NotifyIcon icon;
     private readonly GlobalHotkey hotkey;
     private readonly System.Windows.Forms.Timer uiTimer = new() { Interval = 200 };
@@ -26,6 +28,7 @@ internal sealed class TrayApplication : ApplicationContext
     private Task<string>? playerTest;
     private string? obsProblem;
     private string? displayedProblem;
+    private ObsInput? programScene;
     private bool connected;
     private bool mediaOperationFailed;
     private bool exiting;
@@ -34,6 +37,8 @@ internal sealed class TrayApplication : ApplicationContext
     {
         automationItem = new ToolStripMenuItem("", null, (_, _) => ToggleAutomation());
         menu.Items.Add(automationItem);
+        menu.Items.Add(playerItem);
+        menu.Items.Add("Переподключиться к OBS", null, (_, _) => { if (!exiting) StartObs(); });
         menu.Items.Add("Настройки", null, (_, _) => ShowSettings());
         menu.Items.Add("Открыть папку с логами", null, (_, _) => OpenLogDirectory());
         menu.Items.Add("Открыть страницу обновлений", null, (_, _) => OpenReleasePage());
@@ -46,7 +51,7 @@ internal sealed class TrayApplication : ApplicationContext
 
         uiTimer.Tick += (_, _) =>
         {
-            form?.UpdateLiveStatus(media.Sessions);
+            form?.UpdateLiveStatus(media.Sessions, AutomationStatus());
             UpdateTray();
         };
         uiTimer.Start();
@@ -74,7 +79,7 @@ internal sealed class TrayApplication : ApplicationContext
 
         form ??= new SettingsForm(() => settings, ApplySettings, TestPlayerAsync);
         form.Open();
-        form.UpdateLiveStatus(media.Sessions);
+        form.UpdateLiveStatus(media.Sessions, AutomationStatus());
     }
 
     private string? ApplySettings(AppSettings updated)
@@ -90,7 +95,8 @@ internal sealed class TrayApplication : ApplicationContext
     {
         AppSettings previous = settings;
         settings = updated;
-        if (!string.Equals(updated.PlayerId, previous.PlayerId, StringComparison.OrdinalIgnoreCase))
+        if (updated.PlayerId != previous.PlayerId || updated.PlaybackMode != previous.PlaybackMode ||
+            updated.DuckingProcessPath != previous.DuckingProcessPath)
         {
             mediaOperationFailed = false;
             automation.ClearCommandFailure();
@@ -102,6 +108,7 @@ internal sealed class TrayApplication : ApplicationContext
             StartObs();
         else if (!updated.Inputs.SequenceEqual(previous.Inputs) || updated.ThresholdDb != previous.ThresholdDb ||
                  updated.TriggerDelayMs != previous.TriggerDelayMs ||
+                 updated.AllowsScene(programScene) != previous.AllowsScene(programScene) ||
                  updated.AutomationEnabled != previous.AutomationEnabled)
             gate.Reset(clock.Elapsed);
 
@@ -134,15 +141,15 @@ internal sealed class TrayApplication : ApplicationContext
         }
     }
 
-    private Task<string> TestPlayerAsync(string? selected)
+    private Task<string> TestPlayerAsync(AppSettings preview)
     {
         if (exiting)
             return Task.FromResult("Утилита завершает работу.");
         if (playerTest is { IsCompleted: false } ||
-            settings.AutomationEnabled && gate.State(clock.Elapsed, settings) == AudioState.Loud)
+            settings.AutomationEnabled && settings.AllowsScene(programScene) && gate.State(clock.Elapsed, settings) == AudioState.Loud)
             return Task.FromResult("Плеер занят автоматикой. Повторите тест после заказа.");
 
-        playerTest = automation.TestPlayerAsync(selected, media.Sessions, clock.Elapsed);
+        playerTest = automation.TestPlayerAsync(preview.PlayerId, media.Sessions, clock.Elapsed, preview);
         return playerTest;
     }
 
@@ -150,6 +157,7 @@ internal sealed class TrayApplication : ApplicationContext
     {
         obsConnection?.Cancel();
         connected = false;
+        programScene = null;
         obsProblem = null;
         gate.Reset(clock.Elapsed);
         UpdateTray();
@@ -173,17 +181,20 @@ internal sealed class TrayApplication : ApplicationContext
                     {
                         using var obs = new ObsConnection();
                         await obs.ConnectAsync(endpoint, token);
+                        ObsScenes scenes = await obs.GetScenesAsync(token);
                         token.ThrowIfCancellationRequested();
+                        OnScene(scenes.Current);
                         connected = true;
                         obsProblem = null;
                         lastError = null;
                         UpdateTray();
                         AppFiles.Log("Подключено к OBS.");
-                        await obs.ListenAsync(OnMeters, token);
+                        await obs.ListenAsync(OnMeters, token, OnScene);
                     }
                     catch (Exception error) when (!token.IsCancellationRequested)
                     {
                         connected = false;
+                        programScene = null;
                         obsProblem = error is ObsException { AuthenticationError: true }
                             ? "OBS: проверьте пароль" : "OBS не отвечает";
                         gate.Disconnect(clock.Elapsed);
@@ -205,8 +216,17 @@ internal sealed class TrayApplication : ApplicationContext
 
     private void OnMeters(JsonElement inputs)
     {
+        if (!settings.AllowsScene(programScene))
+            return;
         double? level = ObsConnection.FindPeakDb(inputs, settings.Inputs);
         gate.Observe(level, settings.ThresholdDb, clock.Elapsed);
+    }
+
+    private void OnScene(ObsInput? scene)
+    {
+        if (settings.AllowsScene(programScene) != settings.AllowsScene(scene))
+            gate.Reset(clock.Elapsed);
+        programScene = scene;
     }
 
     private async Task RunAutomationAsync(CancellationToken token)
@@ -219,7 +239,8 @@ internal sealed class TrayApplication : ApplicationContext
                 try
                 {
                     TimeSpan now = clock.Elapsed;
-                    await automation.TickAsync(settings, gate.State(now, settings), media.Sessions, now);
+                    await automation.TickAsync(settings, gate.State(now, settings), media.Sessions, now,
+                        sceneAllowed: !connected || settings.AllowsScene(programScene));
                     mediaOperationFailed = false;
                 }
                 catch (Exception error)
@@ -237,18 +258,23 @@ internal sealed class TrayApplication : ApplicationContext
 
     private void UpdateTray()
     {
-        automationItem.Text = settings.AutomationEnabled ? "Автоматика: Вкл" : "Автоматика: Пауза";
+        automationItem.Text = settings.AutomationEnabled ? "Автоматика: Вкл" : "Автоматика: Выкл";
         automationItem.Checked = settings.AutomationEnabled;
         automationItem.ShortcutKeyDisplayString = hotkey.ActiveKey == 0 ? "" : $"Ctrl+Alt+F{hotkey.ActiveKey}";
+        IMediaSession? activePlayer = PlayerSelection.Find(media.Sessions, settings.PlayerId);
+        string player = activePlayer is null ? "не найден"
+            : settings.PlayerId is null ? "Яндекс Музыка" : activePlayer.Id;
+        playerItem.Text = $"Плеер: {(player.Length > 52 ? player[..49] + "…" : player)}";
         string? problem = settings.AutomationEnabled && settings.Inputs.Length != 0 ? FindProblem() : null;
 
-        string status = !settings.AutomationEnabled ? "Автоматика на паузе"
-            : problem ?? (!connected ? "Ожидание OBS…" : settings.Inputs.Length == 0 ? "Выберите источники OBS" : "Подключено к OBS");
-        string tooltip = $"TrulaAutoPause — {status}";
+        string tooltip = $"TrulaAutoPause — {problem ?? AutomationStatus()}";
         if (icon.Text != tooltip)
             icon.Text = tooltip;
-        Icon nextIcon = !settings.AutomationEnabled ? SystemIcons.Application
-            : problem is not null || !connected ? SystemIcons.Warning : SystemIcons.Information;
+        TrayState state = !settings.AutomationEnabled ? TrayState.Disabled
+            : !connected || problem is not null ? TrayState.Offline
+            : !settings.AllowsScene(programScene) ? TrayState.Disabled
+            : automation.Effect != ActiveEffect.None ? TrayState.Holding : TrayState.Ready;
+        Icon nextIcon = trayIcons[state];
         if (icon.Icon != nextIcon)
             icon.Icon = nextIcon;
 
@@ -257,12 +283,46 @@ internal sealed class TrayApplication : ApplicationContext
         displayedProblem = problem;
     }
 
+    private string AutomationStatus()
+    {
+        if (!settings.AutomationEnabled)
+            return "Автоматика выключена";
+        if (!connected)
+            return obsProblem ?? "Ожидание OBS…";
+        if (!settings.AllowsScene(programScene))
+            return programScene is null ? "Ожидание сцены OBS" : "Автоматика отключена на этой сцене";
+        if (settings.Inputs.Length == 0)
+            return "Выберите источники OBS";
+        if (FindProblem() is { } problem)
+            return problem;
+
+        AudioReading audio = gate.Read(clock.Elapsed, settings);
+        if (automation.Effect != ActiveEffect.None)
+        {
+            if (audio.Above == false)
+                return $"Тишина {Math.Min(audio.Observed.TotalSeconds, settings.ResumeDelaySec):0.0} / {settings.ResumeDelaySec:0.0} с · возврат";
+            return automation.Effect == ActiveEffect.Paused ? "Музыка на паузе" : "Музыка приглушена";
+        }
+        if (automation.ManuallyResumed)
+            return "Ручной режим до конца сигнала";
+        if (automation.ManuallyPaused)
+            return "Плеер на ручной паузе";
+        if (audio.Above == true)
+        {
+            double delay = settings.TriggerDelayMs / 1000d;
+            return $"Сигнал выше порога {Math.Min(audio.Observed.TotalSeconds, delay):0.0} / {delay:0.0} с";
+        }
+        return "Ожидание звука";
+    }
+
     private string? FindProblem()
     {
         if (!connected)
             return obsProblem;
         if (settings.PlayerId is { } id && PlayerSelection.IsBrowser(id))
             return "Выберите десктопный плеер";
+        if (automation.DuckingTargetUnavailable)
+            return "Выберите аудиоприложение";
         if (mediaOperationFailed || automation.CommandFailed)
             return "Плеер не ответил на команду";
         if (media.Sessions is null)
@@ -339,6 +399,7 @@ internal sealed class TrayApplication : ApplicationContext
             form?.CloseForExit();
             hotkey.Dispose();
             icon.Dispose();
+            trayIcons.Dispose();
             menu.Dispose();
             lifetime.Dispose();
         }

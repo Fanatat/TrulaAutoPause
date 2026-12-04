@@ -4,11 +4,14 @@ using System.Globalization;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Automation;
+using System.Windows.Media.Animation;
 using System.Windows.Forms.Integration;
 using System.Windows.Interop;
 using System.Windows.Media;
 using WpfBrush = System.Windows.Media.Brush;
 using WpfButton = System.Windows.Controls.Button;
+using WpfCanvas = System.Windows.Controls.Canvas;
+using WpfListBox = System.Windows.Controls.ListBox;
 
 namespace TrulaAutoPause;
 
@@ -18,16 +21,18 @@ internal sealed partial class SettingsForm : Window
     private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(4);
     private readonly Func<AppSettings> currentSettings;
     private readonly Func<AppSettings, string?> saveSettings;
-    private readonly Func<string?, Task<string>> checkPlayer;
+    private readonly Func<AppSettings, Task<string>> checkPlayer;
     private CancellationTokenSource? previewConnection;
     private long? lastMeterUpdate;
+    private double? lastLevel;
     private string[] playerIds = [];
+    private bool audioScanInProgress;
     private bool passwordEdited;
     private bool passwordShown;
     private bool closingForExit;
 
     public SettingsForm(Func<AppSettings> currentSettings, Func<AppSettings, string?> saveSettings,
-        Func<string?, Task<string>> checkPlayer)
+        Func<AppSettings, Task<string>> checkPlayer)
     {
         this.currentSettings = currentSettings;
         this.saveSettings = saveSettings;
@@ -45,6 +50,19 @@ internal sealed partial class SettingsForm : Window
         resume.Value = settings.ResumeDelaySec;
         trigger.Text = settings.TriggerDelayMs.ToString(CultureInfo.InvariantCulture);
         notifications.IsChecked = settings.NotifyProblems;
+        sceneMode.Items.Add(new Option<SceneFilter>(SceneFilter.All, "Все сцены"));
+        sceneMode.Items.Add(new Option<SceneFilter>(SceneFilter.AllowList, "Только отмеченные"));
+        sceneMode.Items.Add(new Option<SceneFilter>(SceneFilter.BlockList, "Кроме отмеченных"));
+        sceneMode.SelectedIndex = (int)settings.SceneFilter;
+        playbackMode.Items.Add(new Option<PlaybackMode>(PlaybackMode.Pause, "Пауза"));
+        playbackMode.Items.Add(new Option<PlaybackMode>(PlaybackMode.Duck, "Плавное приглушение"));
+        playbackMode.SelectedIndex = (int)settings.PlaybackMode;
+        duckVolume.Value = settings.DuckingPercent;
+        FillAudioApps([], settings.DuckingProcessPath);
+        FillChoices(scenes, [], settings.Scenes);
+        scenes.IsEnabled = SelectedSceneFilter != SceneFilter.All;
+        duckOptions.Visibility = SelectedMode == PlaybackMode.Duck ? Visibility.Visible : Visibility.Collapsed;
+        tabs.SelectedItem = settings.Inputs.Length == 0 ? connectionTab : signalTab;
         hotkeys.Items.Add(new HotkeyChoice(0));
         for (int functionKey = 8; functionKey <= 11; functionKey++)
             hotkeys.Items.Add(new HotkeyChoice(functionKey));
@@ -78,13 +96,32 @@ internal sealed partial class SettingsForm : Window
                 OnPasswordEdited();
         };
         inputs.SelectionChanged += (_, _) => UpdateMeter(null);
+        sceneMode.SelectionChanged += (_, _) => scenes.IsEnabled = SelectedSceneFilter != SceneFilter.All;
+        playbackMode.SelectionChanged += async (_, _) =>
+        {
+            bool ducking = SelectedMode == PlaybackMode.Duck;
+            duckOptions.Visibility = ducking ? Visibility.Visible : Visibility.Collapsed;
+            if (ducking)
+                await RefreshAudioAppsAsync();
+        };
+        duckVolume.ValueChanged += (_, _) => UpdateSliderLabels();
+        meterFrame.SizeChanged += (_, _) => DrawMeter();
+        tabs.SelectionChanged += (_, args) =>
+        {
+            if (ReferenceEquals(args.Source, tabs) && tabs.Template.FindName("PART_SelectedContentHost", tabs) is FrameworkElement page)
+                page.BeginAnimation(OpacityProperty, new DoubleAnimation(.25, 1, TimeSpan.FromMilliseconds(145)));
+        };
         threshold.ValueChanged += (_, _) => UpdateSliderLabels();
         resume.ValueChanged += (_, _) => UpdateSliderLabels();
         Deactivated += (_, _) => SetPasswordVisibility(false);
         IsVisibleChanged += (_, _) =>
         {
             if (IsVisible && !closingForExit)
+            {
                 StartPreview();
+                if (SelectedMode == PlaybackMode.Duck)
+                    _ = RefreshAudioAppsAsync();
+            }
             else
             {
                 SetPasswordVisibility(false);
@@ -116,10 +153,11 @@ internal sealed partial class SettingsForm : Window
         Activate();
     }
 
-    public void UpdateLiveStatus(IReadOnlyList<IMediaSession>? sessions)
+    public void UpdateLiveStatus(IReadOnlyList<IMediaSession>? sessions, string status)
     {
         if (!IsVisible)
             return;
+        liveStatus.Text = status;
         if (lastMeterUpdate is { } updated && Stopwatch.GetElapsedTime(updated) >= TimeSpan.FromMilliseconds(750))
             UpdateMeter(null);
         if (players.IsDropDownOpen || sessions is null)
@@ -220,7 +258,11 @@ internal sealed partial class SettingsForm : Window
     }
 
     private ObsInput[] SelectedInputs => inputs.SelectedItems.Cast<InputChoice>().Select(choice => choice.Input).ToArray();
+    private ObsInput[] SelectedScenes => scenes.SelectedItems.Cast<InputChoice>().Select(choice => choice.Input).ToArray();
     private string? SelectedPlayer => (players.SelectedItem as PlayerChoice)?.Id;
+    private SceneFilter SelectedSceneFilter => (sceneMode.SelectedItem as Option<SceneFilter>)?.Value ?? SceneFilter.All;
+    private PlaybackMode SelectedMode => (playbackMode.SelectedItem as Option<PlaybackMode>)?.Value ?? PlaybackMode.Pause;
+    private string? SelectedAudioPath => (audioApps.SelectedItem as AudioApplication)?.Path is { Length: > 0 } path ? path : null;
 
     private void StepTrigger(object sender, RoutedEventArgs e)
     {
@@ -234,10 +276,16 @@ internal sealed partial class SettingsForm : Window
     {
         testPlayer.IsEnabled = false;
         playerStatus.Visibility = Visibility.Visible;
-        playerStatus.Text = "Проверка паузы и возврата музыки…";
+        playerStatus.Text = "Проверка выбранного действия…";
         try
         {
-            playerStatus.Text = await checkPlayer(SelectedPlayer);
+            playerStatus.Text = await checkPlayer(currentSettings() with
+            {
+                PlayerId = SelectedPlayer,
+                PlaybackMode = SelectedMode,
+                DuckingPercent = (int)duckVolume.Value,
+                DuckingProcessPath = SelectedAudioPath
+            });
         }
         finally
         {
@@ -245,11 +293,55 @@ internal sealed partial class SettingsForm : Window
         }
     }
 
+    private async void RefreshAudio(object sender, RoutedEventArgs e) => await RefreshAudioAppsAsync();
+
+    private async Task RefreshAudioAppsAsync()
+    {
+        if (audioScanInProgress)
+            return;
+
+        audioScanInProgress = true;
+        try
+        {
+            AudioApplication[] applications = await Task.Run(WindowsAudio.FindActiveApplications);
+            if (!closingForExit)
+                FillAudioApps(applications, SelectedAudioPath);
+        }
+        catch (Exception error)
+        {
+            AppFiles.Log($"Не удалось перечислить аудиоприложения ({error.GetType().Name}).");
+            if (!closingForExit)
+            {
+                playerStatus.Text = "Аудиоприложения недоступны. Запустите музыку и нажмите «Обновить».";
+                playerStatus.Visibility = Visibility.Visible;
+            }
+        }
+        finally
+        {
+            audioScanInProgress = false;
+        }
+    }
+
+    private void FillAudioApps(AudioApplication[] available, string? selected)
+    {
+        audioApps.Items.Clear();
+        audioApps.Items.Add(new AudioApplication("", "Авто по плееру"));
+        foreach (AudioApplication app in available)
+            audioApps.Items.Add(app);
+
+        int index = Array.FindIndex(available, app => string.Equals(app.Path, selected, StringComparison.OrdinalIgnoreCase));
+        if (selected is not null && index < 0)
+            audioApps.SelectedIndex = audioApps.Items.Add(new AudioApplication(selected, $"{System.IO.Path.GetFileName(selected)} (недоступно)"));
+        else
+            audioApps.SelectedIndex = index + 1;
+    }
+
     private void SaveSettings(object sender, RoutedEventArgs e)
     {
         if (!TryReadNumber(trigger.Text, 1, 10_000, out int triggerDelay))
         {
             saveStatus.Text = "Введите задержку паузы от 1 до 10 000 мс.";
+            tabs.SelectedItem = automationTab;
             trigger.Focus();
             return;
         }
@@ -268,7 +360,12 @@ internal sealed partial class SettingsForm : Window
                 Password = endpoint.Password,
                 ProtectedPassword = passwordEdited ? null : previous.ProtectedPassword,
                 Inputs = SelectedInputs,
+                SceneFilter = SelectedSceneFilter,
+                Scenes = SelectedScenes,
                 PlayerId = SelectedPlayer,
+                PlaybackMode = SelectedMode,
+                DuckingPercent = (int)duckVolume.Value,
+                DuckingProcessPath = SelectedAudioPath,
                 ThresholdDb = (int)threshold.Value,
                 TriggerDelayMs = triggerDelay,
                 ResumeDelaySec = (int)resume.Value,
@@ -279,6 +376,7 @@ internal sealed partial class SettingsForm : Window
         }
         catch (ObsException error)
         {
+            tabs.SelectedItem = connectionTab;
             saveStatus.Text = error.Message;
             return;
         }
@@ -356,16 +454,20 @@ internal sealed partial class SettingsForm : Window
                         using var obs = new ObsConnection();
                         await obs.ConnectAsync(endpoint, token);
                         ObsInput[] available = await obs.GetInputsAsync(token);
+                        ObsScenes sceneList = await obs.GetScenesAsync(token);
                         token.ThrowIfCancellationRequested();
                         FillInputs(available, SelectedInputs);
+                        UpdateSceneList(sceneList);
+                        UpdateProgramScene(sceneList.Current);
                         SetConnectionStatus(ConnectionState.Connected,
                             available.Length == 0 ? "Добавьте источник в OBS и нажмите «Обновить»." : null);
-                        await obs.ListenAsync(OnMeters, token);
+                        await obs.ListenAsync(OnMeters, token, UpdateProgramScene, UpdateSceneList);
                     }
                     catch (Exception error) when (!token.IsCancellationRequested)
                     {
                         SetConnectionStatus(ConnectionState.Offline, $"{ObsConnection.Describe(error)} {ObsHelp}");
                         UpdateMeter(null);
+                        UpdateProgramScene(null);
                     }
                     await Task.Delay(RetryDelay, token);
                 }
@@ -402,28 +504,51 @@ internal sealed partial class SettingsForm : Window
     private void UpdateMeter(double? level)
     {
         lastMeterUpdate = level.HasValue ? Stopwatch.GetTimestamp() : null;
-        meter.Value = level.HasValue ? Math.Clamp(Math.Round(level.Value + 100), 0, 100) : 0;
+        lastLevel = level;
         meterText.Text = level.HasValue ? $"{level.Value:0} dB" : "Нет сигнала";
+        DrawMeter();
+    }
+
+    private static double MeterPosition(double db) => Math.Clamp((db + 70) / 70, 0, 1);
+
+    private void DrawMeter()
+    {
+        meter.Value = lastLevel is { } level ? MeterPosition(level) * 100 : 0;
+        meter.Foreground = (WpfBrush)FindResource(lastLevel > threshold.Value ? "MeterAboveThreshold" : "MeterNormal");
+        WpfCanvas.SetLeft(thresholdMark, Math.Max(0, (meterFrame.ActualWidth - thresholdMark.Width) * MeterPosition(threshold.Value)));
     }
 
     private void FillInputs(ObsInput[] available, ObsInput[] selected)
     {
-        inputs.Items.Clear();
+        FillChoices(inputs, available, selected);
+        noInputs.Visibility = inputs.Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void UpdateSceneList(ObsScenes snapshot) => FillChoices(scenes, snapshot.Available, SelectedScenes);
+
+    private void UpdateProgramScene(ObsInput? scene)
+    {
+        programSceneText.Text = $"Текущая сцена: {scene?.Name ?? "—"}";
+        programSceneText.ToolTip = programSceneText.Text;
+    }
+
+    private static void FillChoices(WpfListBox list, ObsInput[] available, ObsInput[] selected)
+    {
+        list.Items.Clear();
         foreach (ObsInput input in available)
         {
             var choice = new InputChoice(input, input.Name);
-            inputs.Items.Add(choice);
+            list.Items.Add(choice);
             if (selected.Any(source => source.Matches(input.Name, input.Uuid)))
-                inputs.SelectedItems.Add(choice);
+                list.SelectedItems.Add(choice);
         }
 
         foreach (ObsInput input in selected.Where(source => !available.Any(input => source.Matches(input.Name, input.Uuid))))
         {
             var choice = new InputChoice(input, $"{input.Name} (недоступен)");
-            inputs.Items.Add(choice);
-            inputs.SelectedItems.Add(choice);
+            list.Items.Add(choice);
+            list.SelectedItems.Add(choice);
         }
-        noInputs.Visibility = inputs.Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void FillPlayers(string[] ids, string? selected)
@@ -445,11 +570,14 @@ internal sealed partial class SettingsForm : Window
     {
         thresholdValue.Text = $"{threshold.Value:0} dB";
         resumeValue.Text = $"{resume.Value:0} сек";
+        duckVolumeText.Text = $"{duckVolume.Value:0}% громкости";
+        DrawMeter();
     }
 
     private enum ConnectionState { Idle, Connecting, Connected, Offline }
     private sealed record InputChoice(ObsInput Input, string Text) { public override string ToString() => Text; }
     private sealed record PlayerChoice(string? Id, string Text) { public override string ToString() => Text; }
+    private sealed record Option<T>(T Value, string Text) { public override string ToString() => Text; }
 
     private sealed record HotkeyChoice(int FunctionKey)
     {

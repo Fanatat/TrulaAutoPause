@@ -1,6 +1,8 @@
 namespace TrulaAutoPause;
 
 internal enum AudioState { Waiting, Loud, Quiet }
+internal readonly record struct AudioReading(AudioState State, bool? Above, TimeSpan Observed);
+internal enum ActiveEffect { None, Paused, Ducked }
 
 internal sealed class AudioGate
 {
@@ -34,20 +36,29 @@ internal sealed class AudioGate
         disconnectedAt = now;
     }
 
-    public AudioState State(TimeSpan now, AppSettings settings)
+    public AudioReading Read(TimeSpan now, AppSettings settings)
     {
         if (lastSample is not { } latest || now - latest > MaxSampleGap)
         {
             TimeSpan? signalLostAt = disconnectedAt ?? lastSample + MaxSampleGap;
-            return signalLostAt is { } lost && now - lost >= SignalLossGrace ? AudioState.Quiet : AudioState.Waiting;
+            AudioState state = signalLostAt is { } lost && now - lost >= SignalLossGrace
+                ? AudioState.Quiet : AudioState.Waiting;
+            return new AudioReading(state, null, TimeSpan.Zero);
         }
 
         TimeSpan observed = latest - since;
         if (loud)
-            return observed >= TimeSpan.FromMilliseconds(settings.TriggerDelayMs) ? AudioState.Loud : AudioState.Waiting;
+        {
+            AudioState state = observed >= TimeSpan.FromMilliseconds(settings.TriggerDelayMs)
+                ? AudioState.Loud : AudioState.Waiting;
+            return new AudioReading(state, true, observed);
+        }
 
-        return observed >= TimeSpan.FromSeconds(settings.ResumeDelaySec) ? AudioState.Quiet : AudioState.Waiting;
+        AudioState quiet = observed >= TimeSpan.FromSeconds(settings.ResumeDelaySec) ? AudioState.Quiet : AudioState.Waiting;
+        return new AudioReading(quiet, false, observed);
     }
+
+    public AudioState State(TimeSpan now, AppSettings settings) => Read(now, settings).State;
 }
 
 internal enum Playback { Unavailable, Playing, Paused, Other }
@@ -88,7 +99,7 @@ internal static class PlayerSelection
         : id.Contains("yandex", StringComparison.OrdinalIgnoreCase) && id.Contains("music", StringComparison.OrdinalIgnoreCase);
 }
 
-internal sealed class MusicAutomation(Action<string> log)
+internal sealed class MusicAutomation(Action<string> log, Func<string, string?, DuckingLease?>? openAudio = null)
 {
     private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(4);
     private static readonly TimeSpan PauseSettleTime = TimeSpan.FromMilliseconds(750);
@@ -101,20 +112,34 @@ internal sealed class MusicAutomation(Action<string> log)
     private bool manuallyResumed;
     private bool playerBusy;
     private bool resumeAfterTest;
+    private DuckingLease? ducking;
+    private IMediaSession? duckedSession;
+    private string? duckedSelection;
+    private string? duckedPath;
+    private int duckedPercent;
 
     public bool CommandFailed { get; private set; }
+    public bool DuckingTargetUnavailable { get; private set; }
+    public bool ManuallyResumed => manuallyResumed;
+    public bool ManuallyPaused { get; private set; }
+    public ActiveEffect Effect => ducking is not null ? ActiveEffect.Ducked
+        : pausedSession is not null ? ActiveEffect.Paused : ActiveEffect.None;
 
-    public void ClearCommandFailure() => CommandFailed = false;
+    public void ClearCommandFailure()
+    {
+        CommandFailed = false;
+        DuckingTargetUnavailable = false;
+    }
 
     public async Task TickAsync(AppSettings settings, AudioState audio, IReadOnlyList<IMediaSession>? sessions,
-        TimeSpan now, bool exiting = false)
+        TimeSpan now, bool exiting = false, bool sceneAllowed = true)
     {
         if (playerBusy)
             return;
         playerBusy = true;
         try
         {
-            await UpdatePlayerAsync(settings, audio, sessions, now, exiting);
+            await UpdatePlayerAsync(settings, audio, sessions, now, exiting, sceneAllowed);
         }
         finally
         {
@@ -122,9 +147,10 @@ internal sealed class MusicAutomation(Action<string> log)
         }
     }
 
-    public async Task<string> TestPlayerAsync(string? selected, IReadOnlyList<IMediaSession>? sessions, TimeSpan now)
+    public async Task<string> TestPlayerAsync(string? selected, IReadOnlyList<IMediaSession>? sessions, TimeSpan now,
+        AppSettings? preview = null)
     {
-        if (playerBusy || pausedSession is not null)
+        if (playerBusy || Effect != ActiveEffect.None)
             return "Плеер занят автоматикой. Повторите тест после заказа.";
 
         playerBusy = true;
@@ -135,6 +161,9 @@ internal sealed class MusicAutomation(Action<string> log)
                 return "Плеер не найден. Запустите трек в десктопном приложении и проверьте выбор.";
             if (target.State != Playback.Playing)
                 return "Включите трек в выбранном плеере и повторите тест.";
+            if (preview is { PlaybackMode: PlaybackMode.Duck })
+                return await TestDuckingAsync(target, preview);
+
             if (!await target.TryPauseAsync())
                 return "Плеер отклонил команду паузы.";
 
@@ -171,13 +200,53 @@ internal sealed class MusicAutomation(Action<string> log)
         }
     }
 
-    private async Task UpdatePlayerAsync(AppSettings settings, AudioState audio, IReadOnlyList<IMediaSession>? sessions,
-        TimeSpan now, bool exiting)
+    private async Task<string> TestDuckingAsync(IMediaSession target, AppSettings settings)
     {
-        if (audio == AudioState.Quiet || !settings.AutomationEnabled)
+        using DuckingLease? lease = openAudio?.Invoke(target.Id, settings.DuckingProcessPath);
+        if (lease is null)
+            return "Аудиосессия плеера не найдена. Выберите аудиоприложение при играющем треке.";
+
+        try
+        {
+            await lease.FadeAsync(settings.DuckingPercent);
+            await Task.Delay(350);
+        }
+        finally
+        {
+            await lease.RestoreAsync();
+        }
+        ClearCommandFailure();
+        return "Тест приглушения завершён. Громкость восстановлена.";
+    }
+
+    private async Task UpdatePlayerAsync(AppSettings settings, AudioState audio, IReadOnlyList<IMediaSession>? sessions,
+        TimeSpan now, bool exiting, bool sceneAllowed)
+    {
+        bool enabled = !exiting && settings.AutomationEnabled && sceneAllowed;
+        if (audio == AudioState.Quiet || !enabled)
         {
             manuallyResumed = false;
+            ManuallyPaused = false;
             nextPauseAttempt = now;
+        }
+
+        if (ducking is not null)
+        {
+            bool release = !enabled || audio == AudioState.Quiet || settings.PlaybackMode != PlaybackMode.Duck ||
+                !string.Equals(duckedSelection, settings.PlayerId, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(duckedPath, settings.DuckingProcessPath, StringComparison.OrdinalIgnoreCase) ||
+                duckedPercent != settings.DuckingPercent ||
+                (sessions is not null && !sessions.Contains(duckedSession!));
+            if (release)
+            {
+                await ReleaseDuckingAsync();
+            }
+            else if (duckedSession?.State != Playback.Playing)
+            {
+                manuallyResumed = true;
+                await ReleaseDuckingAsync();
+            }
+            return;
         }
 
         if (pausedSession is { } owner)
@@ -188,21 +257,35 @@ internal sealed class MusicAutomation(Action<string> log)
             }
             else
             {
-                bool release = exiting || resumeAfterTest || !settings.AutomationEnabled || audio == AudioState.Quiet ||
+                bool release = !enabled || resumeAfterTest || settings.PlaybackMode != PlaybackMode.Pause || audio == AudioState.Quiet ||
                     !string.Equals(pausedSelection, settings.PlayerId, StringComparison.OrdinalIgnoreCase);
                 await CheckOwnedPauseAsync(owner, release, now, exiting);
                 return;
             }
         }
 
-        if (exiting || !settings.AutomationEnabled || audio != AudioState.Loud || manuallyResumed || now < nextPauseAttempt)
+        if (!enabled || audio != AudioState.Loud || manuallyResumed || now < nextPauseAttempt)
             return;
 
         IMediaSession? target = PlayerSelection.Find(sessions, settings.PlayerId);
-        if (target?.State != Playback.Playing)
+        Playback? playback = target?.State;
+        if (ManuallyPaused && playback == Playback.Playing)
+        {
+            ManuallyPaused = false;
+            manuallyResumed = true;
+            return;
+        }
+        ManuallyPaused = playback == Playback.Paused;
+        if (playback != Playback.Playing || target is null)
             return;
 
         nextPauseAttempt = now + RetryDelay;
+        if (settings.PlaybackMode == PlaybackMode.Duck)
+        {
+            await StartDuckingAsync(target, settings);
+            return;
+        }
+
         CommandFailed = !await target.TryPauseAsync();
         if (!CommandFailed)
         {
@@ -213,6 +296,46 @@ internal sealed class MusicAutomation(Action<string> log)
         {
             log("Медиасессия не подтвердила паузу. Попытка повторится при наличии звука.");
         }
+    }
+
+    private async Task StartDuckingAsync(IMediaSession target, AppSettings settings)
+    {
+        ducking = openAudio?.Invoke(target.Id, settings.DuckingProcessPath);
+        DuckingTargetUnavailable = ducking is null;
+        CommandFailed = DuckingTargetUnavailable;
+        if (ducking is null)
+            return;
+
+        duckedSession = target;
+        duckedSelection = settings.PlayerId;
+        duckedPath = settings.DuckingProcessPath;
+        duckedPercent = settings.DuckingPercent;
+        try
+        {
+            await ducking.FadeAsync(duckedPercent);
+            log("Громкость плеера приглушена.");
+        }
+        catch
+        {
+            await ReleaseDuckingAsync();
+            throw;
+        }
+    }
+
+    private async Task ReleaseDuckingAsync()
+    {
+        using DuckingLease? lease = ducking;
+        try
+        {
+            if (lease is not null)
+                await lease.RestoreAsync();
+        }
+        finally
+        {
+            ducking = null;
+            duckedSession = null;
+        }
+        log("Громкость плеера восстановлена.");
     }
 
     private async Task CheckOwnedPauseAsync(IMediaSession owner, bool release, TimeSpan now, bool exiting)

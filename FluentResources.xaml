@@ -19,6 +19,53 @@
     <SolidColorBrush x:Key="WaitingBackground" Color="#353A48"/>
     <SolidColorBrush x:Key="ReadyBackground" Color="#214037"/>
     <SolidColorBrush x:Key="ReadyText" Color="#9DE8C1"/>
+    <SolidColorBrush x:Key="MeterNormal" Color="#6CDCAB"/>
+    <SolidColorBrush x:Key="MeterAboveThreshold" Color="#FFAB64"/>
+
+    <Style x:Key="SettingsTabs" TargetType="TabControl">
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="TabControl">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition/>
+                        </Grid.RowDefinitions>
+                        <TabPanel IsItemsHost="True" KeyboardNavigation.TabIndex="0"
+                                  KeyboardNavigation.TabNavigation="Local"/>
+                        <ContentPresenter Grid.Row="1" x:Name="PART_SelectedContentHost" ContentSource="SelectedContent"/>
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style x:Key="SettingsTab" TargetType="TabItem">
+        <Setter Property="Foreground" Value="{StaticResource MutedText}"/>
+        <Setter Property="Margin" Value="0,0,6,0"/>
+        <Setter Property="Padding" Value="14,7"/>
+        <Setter Property="FocusVisualStyle" Value="{DynamicResource KeyboardFocus}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="TabItem">
+                    <Border x:Name="TabSurface" CornerRadius="7" BorderThickness="1" BorderBrush="Transparent"
+                            Background="{StaticResource HeaderBackground}">
+                        <ContentPresenter ContentSource="Header" Margin="{TemplateBinding Padding}"
+                                          HorizontalAlignment="Center" RecognizesAccessKey="True"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="TabSurface" Property="Background" Value="{StaticResource HoverBackground}"/>
+                        </Trigger>
+                        <Trigger Property="IsSelected" Value="True">
+                            <Setter TargetName="TabSurface" Property="Background" Value="{StaticResource FieldBackground}"/>
+                            <Setter TargetName="TabSurface" Property="BorderBrush" Value="{StaticResource Accent}"/>
+                            <Setter Property="Foreground" Value="{StaticResource Text}"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
 
     <Style x:Key="KeyboardFocus" TargetType="Control">
         <Setter Property="Template">

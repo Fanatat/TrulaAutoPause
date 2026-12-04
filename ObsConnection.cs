@@ -11,10 +11,12 @@ internal sealed class ObsException(string message, bool authenticationError = fa
     public bool AuthenticationError { get; } = authenticationError;
 }
 
+internal sealed record ObsScenes(ObsInput? Current, ObsInput[] Available);
+
 internal sealed class ObsConnection : IDisposable
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(4);
-    private const int MeterSubscription = 1 << 16;
+    private const int Subscriptions = (1 << 16) | (1 << 2) | (1 << 1); // Volume meters, scenes, configuration.
     private const int MaxMessageBytes = 2 * 1024 * 1024;
 
     private readonly ClientWebSocket socket = new();
@@ -33,7 +35,7 @@ internal sealed class ObsConnection : IDisposable
         var identify = new Dictionary<string, object>
         {
             ["rpcVersion"] = 1,
-            ["eventSubscriptions"] = MeterSubscription
+            ["eventSubscriptions"] = Subscriptions
         };
         if (data.TryGetProperty("authentication", out JsonElement auth))
         {
@@ -52,35 +54,57 @@ internal sealed class ObsConnection : IDisposable
 
     public async Task<ObsInput[]> GetInputsAsync(CancellationToken cancellationToken)
     {
+        JsonElement response = await RequestAsync("GetInputList", cancellationToken);
+        return ReadItems(response, "inputs", "inputName", "inputUuid");
+    }
+
+    public async Task<ObsScenes> GetScenesAsync(CancellationToken cancellationToken)
+    {
+        ObsInput? lastEvent = null;
+        bool observedChange = false;
+        JsonElement response = await RequestAsync("GetSceneList", cancellationToken, data =>
+        {
+            string? type = data.GetProperty("eventType").GetString();
+            if (type is not ("CurrentProgramSceneChanged" or "CurrentSceneCollectionChanging"))
+                return;
+            observedChange = true;
+            lastEvent = type == "CurrentProgramSceneChanged"
+                ? ReadSource(data.GetProperty("eventData"), "sceneName", "sceneUuid") : null;
+        });
+        ObsInput? current = observedChange ? lastEvent : ReadSource(response, "currentProgramSceneName", "currentProgramSceneUuid");
+        return new ObsScenes(current, ReadItems(response, "scenes", "sceneName", "sceneUuid"));
+    }
+
+    private async Task<JsonElement> RequestAsync(string requestType, CancellationToken cancellationToken,
+        Action<JsonElement>? onEvent = null)
+    {
         using var deadline = Deadline(cancellationToken);
         CancellationToken token = deadline.Token;
-        const string requestId = "input-list";
-        await SendAsync(new { op = 6, d = new { requestType = "GetInputList", requestId } }, token);
+        string requestId = Guid.NewGuid().ToString("N");
+        await SendAsync(new { op = 6, d = new { requestType, requestId } }, token);
 
         while (true)
         {
             using JsonDocument message = await ReceiveAsync(token);
             JsonElement root = message.RootElement;
-            if (root.GetProperty("op").GetInt32() != 7)
+            int opcode = root.GetProperty("op").GetInt32();
+            if (opcode == 5)
+                onEvent?.Invoke(root.GetProperty("d"));
+            if (opcode != 7)
                 continue;
 
             JsonElement data = root.GetProperty("d");
             if (data.GetProperty("requestId").GetString() != requestId)
                 continue;
             if (!data.GetProperty("requestStatus").GetProperty("result").GetBoolean())
-                throw new ObsException("OBS не вернул список источников. Нажмите «Обновить».");
+                throw new ObsException("OBS не вернул список сцен или источников. Нажмите «Обновить».");
 
-            return data.GetProperty("responseData").GetProperty("inputs").EnumerateArray()
-                .Select(input => new ObsInput(
-                    input.GetProperty("inputName").GetString() ?? "",
-                    OptionalString(input, "inputUuid")))
-                .Where(input => input.Name.Length != 0)
-                .OrderBy(input => input.Name, StringComparer.CurrentCultureIgnoreCase)
-                .ToArray();
+            return data.GetProperty("responseData").Clone();
         }
     }
 
-    public async Task ListenAsync(Action<JsonElement> onMeters, CancellationToken cancellationToken)
+    public async Task ListenAsync(Action<JsonElement> onMeters, CancellationToken cancellationToken,
+        Action<ObsInput?>? onScene = null, Action<ObsScenes>? onScenesRefreshed = null)
     {
         while (!cancellationToken.IsCancellationRequested)
         {
@@ -92,10 +116,36 @@ internal sealed class ObsConnection : IDisposable
                 continue;
 
             JsonElement data = root.GetProperty("d");
-            if (data.GetProperty("eventType").GetString() == "InputVolumeMeters")
-                onMeters(data.GetProperty("eventData").GetProperty("inputs"));
+            switch (data.GetProperty("eventType").GetString())
+            {
+                case "InputVolumeMeters":
+                    onMeters(data.GetProperty("eventData").GetProperty("inputs"));
+                    break;
+                case "CurrentProgramSceneChanged":
+                    onScene?.Invoke(ReadSource(data.GetProperty("eventData"), "sceneName", "sceneUuid"));
+                    break;
+                case "CurrentSceneCollectionChanging":
+                    onScene?.Invoke(null);
+                    break;
+                case "CurrentSceneCollectionChanged":
+                    if (onScene is not null || onScenesRefreshed is not null)
+                    {
+                        ObsScenes scenes = await GetScenesAsync(cancellationToken);
+                        onScene?.Invoke(scenes.Current);
+                        onScenesRefreshed?.Invoke(scenes);
+                    }
+                    break;
+            }
         }
     }
+
+    private static ObsInput[] ReadItems(JsonElement response, string array, string name, string uuid) =>
+        response.GetProperty(array).EnumerateArray()
+            .Select(item => ReadSource(item, name, uuid)).OfType<ObsInput>()
+            .OrderBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase).ToArray();
+
+    private static ObsInput? ReadSource(JsonElement data, string name, string uuid) =>
+        OptionalString(data, name) is { Length: > 0 } value ? new ObsInput(value, OptionalString(data, uuid)) : null;
 
     public static double? FindPeakDb(JsonElement inputs, IReadOnlyList<ObsInput> selected)
     {

@@ -58,19 +58,6 @@ public static class SettingsCapture
     public static extern bool PrintWindow(IntPtr window, IntPtr target, uint flags);
 }
 '@
-        $transform = $null
-        if ($window.TryGetCurrentPattern([Windows.Automation.TransformPattern]::Pattern, [ref]$transform) -and
-            $transform.Current.CanResize) {
-            # Capture the complete layout even on the runner's 720p desktop.
-            $initialBounds = $window.Current.BoundingRectangle
-            try {
-                $transform.Resize($initialBounds.Width, 870)
-                Start-Sleep -Milliseconds 300
-            }
-            catch {
-                Write-Warning 'The preview will use the default window size.'
-            }
-        }
         $bounds = $window.Current.BoundingRectangle
         $bitmap = [Drawing.Bitmap]::new([int]$bounds.Width, [int]$bounds.Height,
             [Drawing.Imaging.PixelFormat]::Format24bppRgb)
@@ -95,13 +82,26 @@ public static class SettingsCapture
         }
     }
 
+    foreach ($page in @(@('SignalTab', 'ObsInputs'), @('AutomationTab', 'PlaybackMode'))) {
+        $tab = Find-Control $window $page[0]
+        if (!$tab) { throw "Missing settings tab $($page[0])." }
+        $tab.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+        Wait-Until {
+            $content = Find-Control $window $page[1]
+            $content -and !$content.Current.IsOffscreen
+        } "Switching to $($page[0]) did not display its settings."
+    }
+    if (!$window.Current.BoundingRectangle.Height -or $window.Current.BoundingRectangle.Height -gt 770) {
+        throw 'The settings window did not use the compact default height.'
+    }
+
     if (!$app.CloseMainWindow()) { throw 'Could not send the window close request.' }
     Wait-Until {
         $app.Refresh()
         if ($app.HasExited) { throw 'Closing settings also exited the tray application.' }
         $app.MainWindowHandle -eq [IntPtr]::Zero
     } 'Closing settings did not hide the window.'
-    Write-Output 'OK: settings window title, password reveal and close to tray.'
+    Write-Output 'OK: compact settings window, tabs, password reveal and close to tray.'
 }
 finally {
     if (!$app.HasExited) {

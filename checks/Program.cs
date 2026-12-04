@@ -12,16 +12,18 @@ CheckMeterTiming();
 CheckSettingsAndMeters();
 #if WINDOWS
 CheckProtectedConfig();
+CheckWindowsAudio();
 #endif
 await CheckMediaPollingAsync();
 await CheckMeterOutageAsync(disconnect: true);
 await CheckMeterOutageAsync(disconnect: false);
 await CheckOwnershipAsync();
+await CheckSceneAndDuckingAsync();
 await CheckPlayerTestAsync();
 await CheckWebSocketAsync(authenticated: true, rejectPassword: false);
 await CheckWebSocketAsync(authenticated: false, rejectPassword: false, idleScene: true);
 await CheckWebSocketAsync(authenticated: true, rejectPassword: true);
-Console.WriteLine("OK: настройки, несколько источников, тест плеера, владение паузой и восстановление OBS/SMTC.");
+Console.WriteLine("OK: фильтры сцен, приглушение и восстановление громкости, ручная пауза, протокол OBS.");
 
 static void CheckSettingsAndMeters()
 {
@@ -45,9 +47,23 @@ static void CheckSettingsAndMeters()
         "combined meter did not pick the loudest selected post-fader peak");
     Require(ObsConnection.FindPeakDb(meters.RootElement, [new ObsInput("Absent", null)]) is null,
         "an unselected input supplied the meter");
+
+    var listed = settings with { SceneFilter = SceneFilter.AllowList, Scenes = [new ObsInput("Game", "one")] };
+    Require(listed.AllowsScene(new ObsInput("Game renamed", "one")) && !listed.AllowsScene(new ObsInput("Game", "other")),
+        "scene allow list did not track UUIDs");
+    var blocked = listed with { SceneFilter = SceneFilter.BlockList };
+    Require(!blocked.AllowsScene(new ObsInput("Game", null)) && blocked.AllowsScene(new ObsInput("Break", null)) &&
+        !blocked.AllowsScene(null), "scene block list failed for legacy or unknown scenes");
 }
 
 #if WINDOWS
+static void CheckWindowsAudio()
+{
+    AudioApplication[] applications = WindowsAudio.FindActiveApplications();
+    Require(applications.All(app => Path.IsPathFullyQualified(app.Path)), "Core Audio returned a non-absolute executable path");
+    Console.WriteLine($"OK: native Core Audio enumeration, {applications.Length} active applications.");
+}
+
 static void CheckProtectedConfig()
 {
     DirectoryInfo folder = Directory.CreateTempSubdirectory("trula-checks-");
@@ -94,6 +110,8 @@ static void CheckMeterTiming()
     for (int time = 800; time < 1500; time += 50)
         Meter(-30, time);
     Require(State(1499) == AudioState.Waiting, "trigger fired before 700 ms of continuous sound");
+    AudioReading progress = gate.Read(Ms(1499), settings);
+    Require(progress.Above == true && progress.Observed == Ms(650), "the status does not report observed trigger progress");
     Meter(-30, 1500);
     Require(State(1500) == AudioState.Loud, "700 ms of sound did not trigger a pause");
     Require(gate.State(Ms(1500), settings with { TriggerDelayMs = 900 }) == AudioState.Waiting, "configured trigger delay was ignored");
@@ -242,6 +260,50 @@ static async Task CheckPlayerTestAsync()
     Require(player.Pauses == pauses && player.State == Playback.Playing, "automation overrode the streamer's Play command");
 }
 
+static async Task CheckSceneAndDuckingAsync()
+{
+    var settings = new AppSettings();
+    var player = new FakeSession("Yandex.Music", Playback.Playing);
+    IMediaSession[] sessions = [player];
+    var scene = new MusicAutomation(_ => { });
+    await scene.TickAsync(settings, AudioState.Loud, sessions, Ms(0), sceneAllowed: false);
+    Require(player.Pauses == 0, "an excluded scene paused music");
+    await scene.TickAsync(settings, AudioState.Loud, sessions, Ms(1000));
+    Require(scene.Effect == ActiveEffect.Paused, "an allowed scene did not pause playback");
+    await scene.TickAsync(settings, AudioState.Loud, sessions, Ms(2000), sceneAllowed: false);
+    Require(player.Plays == 1 && scene.Effect == ActiveEffect.None, "a scene change did not release its owned pause");
+
+    player.State = Playback.Paused;
+    await scene.TickAsync(settings, AudioState.Loud, sessions, Ms(2500));
+    await scene.TickAsync(settings, AudioState.Quiet, sessions, Ms(3000));
+    Require(player.Plays == 1, "an originally paused player was resumed");
+
+    settings = settings with { PlaybackMode = PlaybackMode.Duck, DuckingPercent = 25, DuckingProcessPath = "player.exe" };
+    var song = new FakeLevel(.8f);
+    var secondary = new FakeLevel(.4f);
+    int opens = 0;
+    var automation = new MusicAutomation(_ => { }, (id, path) =>
+    {
+        Require(id == player.Id && path == "player.exe", "ducking targeted a different app");
+        opens++;
+        return new DuckingLease([song, secondary]);
+    });
+
+    await automation.TickAsync(settings, AudioState.Loud, sessions, Ms(0));
+    Require(opens == 0, "ducking acquired a manually paused player");
+    player.State = Playback.Playing;
+    await automation.TickAsync(settings, AudioState.Quiet, sessions, Ms(1000));
+    await automation.TickAsync(settings, AudioState.Loud, sessions, Ms(2000));
+    Require(automation.Effect == ActiveEffect.Ducked && Math.Abs(song.Volume - .2f) < .001f &&
+        Math.Abs(secondary.Volume - .1f) < .001f, "ducking did not scale each original volume");
+    Require(song.Writes > 1 && player.Pauses == 1 && player.Plays == 1, "ducking skipped the fade or sent a playback command");
+
+    secondary.Volume = .6f; // The streamer changed the mixer while ducked.
+    await automation.TickAsync(settings, AudioState.Loud, sessions, Ms(3000), sceneAllowed: false);
+    Require(automation.Effect == ActiveEffect.None && Math.Abs(song.Volume - .8f) < .001f &&
+        Math.Abs(secondary.Volume - .6f) < .001f, "scene change restored the wrong volume or overwrote the mixer");
+}
+
 static Task CheckWebSocketAsync(bool authenticated, bool rejectPassword, bool idleScene = false)
 {
     return WithMockObsAsync(RunServerAsync, RunClientAsync);
@@ -255,7 +317,7 @@ static Task CheckWebSocketAsync(bool authenticated, bool rejectPassword, bool id
         JsonElement identifyData = identify.RootElement.GetProperty("d");
         Require(identify.RootElement.GetProperty("op").GetInt32() == 1, "missing Identify");
         Require(identifyData.GetProperty("rpcVersion").GetInt32() == 1, "incorrect RPC version");
-        Require(identifyData.GetProperty("eventSubscriptions").GetInt32() == 65536, "incorrect event subscription");
+        Require(identifyData.GetProperty("eventSubscriptions").GetInt32() == 65542, "incorrect scene and meter subscriptions");
         Require(identifyData.TryGetProperty("authentication", out JsonElement auth) == authenticated, "incorrect authentication presence");
         if (authenticated && !rejectPassword)
             Require(auth.GetString() == "5V0L/fjnUFGrYDZAcNL5jQ+NsTtpB8ziA6Vjij7WNkI=", "incorrect password hash");
@@ -287,8 +349,23 @@ static Task CheckWebSocketAsync(bool authenticated, bool rejectPassword, bool id
                 responseData = new { inputs = new[] { new { inputName = "Trula", inputUuid = "trula" } } }
             }
         }), token);
+        using JsonDocument sceneRequest = await Read(socket, token);
+        JsonElement sceneData = sceneRequest.RootElement.GetProperty("d");
+        Require(sceneData.GetProperty("requestType").GetString() == "GetSceneList", "missing GetSceneList");
+        await Send(socket, JsonSerializer.Serialize(new
+        {
+            op = 7,
+            d = new
+            {
+                requestId = sceneData.GetProperty("requestId").GetString(),
+                requestStatus = new { result = true },
+                responseData = new { currentProgramSceneName = "Game", currentProgramSceneUuid = "game",
+                    scenes = new[] { new { sceneName = "Game", sceneUuid = "game" }, new { sceneName = "Break", sceneUuid = "break" } } }
+            }
+        }), token);
         if (idleScene)
             await Task.Delay(TimeSpan.FromSeconds(5), token);
+        await Send(socket, """{"op":5,"d":{"eventType":"CurrentProgramSceneChanged","eventData":{"sceneName":"Break","sceneUuid":"break"}}}""", token);
         await Send(socket, meter, token);
         await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "OBS shutdown", token);
     }
@@ -308,6 +385,9 @@ static Task CheckWebSocketAsync(bool authenticated, bool rejectPassword, bool id
 
         ObsInput[] inputs = await obs.GetInputsAsync(token);
         Require(inputs is [{ Name: "Trula", Uuid: "trula" }], "GetInputList did not return the source");
+        ObsScenes sceneSnapshot = await obs.GetScenesAsync(token);
+        Require(sceneSnapshot.Current?.Uuid == "game" && sceneSnapshot.Available.Length == 2, "GetSceneList did not return scenes");
+        ObsInput? currentScene = sceneSnapshot.Current;
         int frames = 0;
         try
         {
@@ -317,12 +397,13 @@ static Task CheckWebSocketAsync(bool authenticated, bool rejectPassword, bool id
                 Require(ObsConnection.FindPeakDb(frame, inputs) is double value && Math.Abs(value - -20) < 0.0001,
                     "wrong channel peak or UUID matching");
                 Require(ObsConnection.FindPeakDb(frame, [new ObsInput("Микрофон", null)]) == 0, "legacy name matching failed");
-            }, token);
+            }, token, onScene: changed => currentScene = changed);
             throw new InvalidOperationException("OBS close was ignored");
         }
         catch (ObsException error) when (error.Message.Contains("закрыл соединение"))
         {
             Require(frames == 1, "a meter frame was lost or replayed");
+            Require(currentScene?.Uuid == "break", "current program scene event was not delivered");
         }
     }
 }
@@ -404,4 +485,21 @@ sealed class FakeSession(string id, Playback state) : IMediaSession
             State = Playback.Playing;
         return Task.FromResult(AcceptPlay);
     }
+}
+
+sealed class FakeLevel(float initial) : IAudioLevel
+{
+    private float volume = initial;
+    public int Writes { get; private set; }
+    public float Volume
+    {
+        get => volume;
+        set
+        {
+            Writes++;
+            volume = value;
+        }
+    }
+
+    public void Dispose() { }
 }
