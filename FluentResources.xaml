@@ -41,13 +41,13 @@
     </Style>
     <Style x:Key="SettingsTab" TargetType="TabItem">
         <Setter Property="Foreground" Value="{StaticResource MutedText}"/>
-        <Setter Property="Margin" Value="0,0,6,0"/>
+        <Setter Property="Margin" Value="0"/>
         <Setter Property="Padding" Value="14,7"/>
         <Setter Property="FocusVisualStyle" Value="{DynamicResource KeyboardFocus}"/>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="TabItem">
-                    <Border x:Name="TabSurface" CornerRadius="7" BorderThickness="1" BorderBrush="Transparent"
+                    <Border x:Name="TabSurface" Margin="0,0,6,0" CornerRadius="7" BorderThickness="1" BorderBrush="Transparent"
                             Background="{StaticResource HeaderBackground}">
                         <ContentPresenter ContentSource="Header" Margin="{TemplateBinding Padding}"
                                           HorizontalAlignment="Center" RecognizesAccessKey="True"/>
@@ -306,6 +306,28 @@
                 </ControlTemplate>
             </Setter.Value>
         </Setter>
+    </Style>
+
+    <Style x:Key="SourceList" TargetType="ListBox">
+        <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled"/>
+        <Setter Property="ScrollViewer.CanContentScroll" Value="True"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ListBox">
+                    <ScrollViewer Focusable="False"
+                                  HorizontalScrollBarVisibility="{TemplateBinding ScrollViewer.HorizontalScrollBarVisibility}"
+                                  VerticalScrollBarVisibility="{TemplateBinding ScrollViewer.VerticalScrollBarVisibility}"
+                                  CanContentScroll="{TemplateBinding ScrollViewer.CanContentScroll}">
+                        <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Contained"/>
+                    </ScrollViewer>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+        <Style.Triggers>
+            <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Opacity" Value=".62"/>
+            </Trigger>
+        </Style.Triggers>
     </Style>
 
     <Style x:Key="SourceRow" TargetType="ListBoxItem">

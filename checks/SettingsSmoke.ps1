@@ -48,7 +48,34 @@ try {
         $maskedAgain -and !$maskedAgain.Current.IsOffscreen
     } 'The password button did not restore masking.'
 
+    $previousLeft = [double]::NegativeInfinity
+    foreach ($id in @('ConnectionTab', 'SignalTab', 'AutomationTab')) {
+        $tab = Find-Control $window $id
+        if (!$tab -or $tab.Current.BoundingRectangle.Left -le $previousLeft) {
+            throw 'Settings tabs must be arranged in setup order.'
+        }
+        $previousLeft = $tab.Current.BoundingRectangle.Left
+    }
+
+    foreach ($page in @(@('SignalTab', 'ObsInputs'), @('AutomationTab', 'PlaybackMode'))) {
+        $tab = Find-Control $window $page[0]
+        if (!$tab) { throw "Missing settings tab $($page[0])." }
+        $tab.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+        Wait-Until {
+            $content = Find-Control $window $page[1]
+            $content -and !$content.Current.IsOffscreen
+        } "Switching to $($page[0]) did not display its settings."
+    }
+
     if ($Screenshot) {
+        $signalTab = Find-Control $window 'SignalTab'
+        $signalTab.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+        Wait-Until {
+            $content = Find-Control $window 'ObsInputs'
+            $content -and !$content.Current.IsOffscreen
+        } 'The Signal tab did not become visible for the screenshot.'
+        Start-Sleep -Milliseconds 200
+
         Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -75,6 +102,19 @@ public static class SettingsCapture
                 $graphics.CopyFromScreen([int]$bounds.Left, [int]$bounds.Top, 0, 0, $bitmap.Size)
             }
             $bitmap.Save($Screenshot, [Drawing.Imaging.ImageFormat]::Png)
+
+            $tabBounds = $signalTab.Current.BoundingRectangle
+            $right = [int]($tabBounds.Right - $bounds.Left)
+            $middle = [int]($tabBounds.Top - $bounds.Top + $tabBounds.Height / 2)
+            $hasRightBorder = $false
+            for ($x = [Math]::Max(0, $right - 20); $x -le [Math]::Min($bitmap.Width - 1, $right + 2); $x++) {
+                $edge = $bitmap.GetPixel($x, $middle)
+                if ($edge.B -ge 210 -and $edge.G -ge 145 -and $edge.B -ge ($edge.R + 75)) {
+                    $hasRightBorder = $true
+                    break
+                }
+            }
+            if (!$hasRightBorder) { throw 'The selected tab is missing its right outline.' }
         }
         finally {
             $graphics.Dispose()
@@ -82,15 +122,6 @@ public static class SettingsCapture
         }
     }
 
-    foreach ($page in @(@('SignalTab', 'ObsInputs'), @('AutomationTab', 'PlaybackMode'))) {
-        $tab = Find-Control $window $page[0]
-        if (!$tab) { throw "Missing settings tab $($page[0])." }
-        $tab.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
-        Wait-Until {
-            $content = Find-Control $window $page[1]
-            $content -and !$content.Current.IsOffscreen
-        } "Switching to $($page[0]) did not display its settings."
-    }
     if (!$window.Current.BoundingRectangle.Height -or $window.Current.BoundingRectangle.Height -gt 770) {
         throw 'The settings window did not use the compact default height.'
     }
@@ -101,7 +132,7 @@ public static class SettingsCapture
         if ($app.HasExited) { throw 'Closing settings also exited the tray application.' }
         $app.MainWindowHandle -eq [IntPtr]::Zero
     } 'Closing settings did not hide the window.'
-    Write-Output 'OK: compact settings window, tabs, password reveal and close to tray.'
+    Write-Output 'OK: setup tab order, complete selected tab outline, password reveal and close to tray.'
 }
 finally {
     if (!$app.HasExited) {
