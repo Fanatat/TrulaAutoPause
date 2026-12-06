@@ -17,7 +17,7 @@ namespace TrulaAutoPause;
 
 internal sealed partial class SettingsForm : Window
 {
-    private const string ObsHelp = "Включите сервер в OBS через «Инструменты → Настройки сервера WebSocket».";
+    private const string ObsHelp = "Включите сервер в OBS через «Сервис → Настройки сервера WebSocket».";
     private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(4);
     private readonly Func<AppSettings> currentSettings;
     private readonly Func<AppSettings, string?> saveSettings;
