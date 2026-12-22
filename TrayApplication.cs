@@ -362,7 +362,7 @@ internal sealed class TrayApplication : ApplicationContext
     {
         try
         {
-            Process.Start(new ProcessStartInfo("https://github.com/Fanatat/trulo_vs_yandex/releases/latest")
+            Process.Start(new ProcessStartInfo("https://github.com/Fanatat/TrulaAutoPause/releases/latest")
             {
                 UseShellExecute = true
             })?.Dispose();
